@@ -71,12 +71,26 @@ static int ifindex_of(const char *ifname)
 #define TC_HANDLE   1
 #define TC_PRIORITY 1
 
+// libbpf print callback that discards everything. Used only around calls
+// whose failure is an expected answer, not an error.
+static int silent_print(enum libbpf_print_level level, const char *fmt, va_list ap)
+{
+    (void)level; (void)fmt; (void)ap;
+    return 0;
+}
+
 static int tc_attach_egress(int ifindex, int prog_fd)
 {
     // The hook = the clsact qdisc on this interface, which holds TC BPF
     // programs for ingress and egress. Create it if it doesn't exist yet.
+    // An existing clsact (e.g. left by a previous unload) gives -EEXIST,
+    // which is fine; libbpf would still log the kernel's "Exclusivity flag
+    // on, cannot modify" message, so mute it for this call. Any other error
+    // is returned and reported by the caller.
     LIBBPF_OPTS(bpf_tc_hook, hook, .ifindex = ifindex, .attach_point = BPF_TC_EGRESS);
+    libbpf_print_fn_t old_print = libbpf_set_print(silent_print);
     int err = bpf_tc_hook_create(&hook);
+    libbpf_set_print(old_print);
     if (err && err != -EEXIST)
         return err;
 
@@ -85,14 +99,6 @@ static int tc_attach_egress(int ifindex, int prog_fd)
     LIBBPF_OPTS(bpf_tc_opts, opts, .handle = TC_HANDLE, .priority = TC_PRIORITY,
                 .prog_fd = prog_fd);
     return bpf_tc_attach(&hook, &opts);
-}
-
-// libbpf print callback that discards everything. Used only around calls
-// whose failure is an expected answer, not an error.
-static int silent_print(enum libbpf_print_level level, const char *fmt, va_list ap)
-{
-    (void)level; (void)fmt; (void)ap;
-    return 0;
 }
 
 // Returns the attached prog id (0 if none) via *prog_id; detaches if present.
@@ -492,6 +498,21 @@ static int cmd_list(void)
     return rc;
 }
 
+static const char *const ct_state_names[CT_STATE_MAX] = {
+    [CT_NONE]        = "NONE",
+    [CT_SYN_SENT]    = "SYN_SENT",
+    [CT_SYN_RECV]    = "SYN_RECV",
+    [CT_ESTABLISHED] = "ESTABLISHED",
+    [CT_FIN_WAIT]    = "FIN_WAIT",
+    [CT_CLOSED]      = "CLOSED",
+};
+
+static const char *ct_state_name(__u32 packed)
+{
+    __u32 s = packed & CT_STATE_MASK;
+    return s < CT_STATE_MAX ? ct_state_names[s] : "?";
+}
+
 // ---------------------------------------------------------------------------
 // Connection table
 // ---------------------------------------------------------------------------
@@ -516,8 +537,8 @@ static int cmd_conntrack(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     __u64 now = (__u64)ts.tv_sec * 1000000000ull + ts.tv_nsec;
 
-    printf("%-5s %-21s    %-21s %8s %8s %8s %8s\n",
-           "proto", "initiator", "responder", "pkts>", "pkts<", "age_s", "idle_s");
+    printf("%-5s %-21s    %-21s %-11s %7s %7s %7s %7s\n",
+           "proto", "initiator", "responder", "state", "pkts>", "pkts<", "age_s", "idle_s");
     struct ct_key cur, next;
     void *prev = NULL;
     int n = 0;
@@ -529,8 +550,8 @@ static int cmd_conntrack(void)
             fmt_endpoint(hi, sizeof(hi), next.addr_hi, next.port_hi);
             const char *ini = e.orig_is_lo ? lo : hi;
             const char *rsp = e.orig_is_lo ? hi : lo;
-            printf("%-5s %-21s -> %-21s %8llu %8llu %8.1f %8.1f\n",
-                   proto_name(next.proto), ini, rsp,
+            printf("%-5s %-21s -> %-21s %-11s %7llu %7llu %7.1f %7.1f\n",
+                   proto_name(next.proto), ini, rsp, ct_state_name(e.state),
                    (unsigned long long)e.pkts_orig,
                    (unsigned long long)e.pkts_reply,
                    (now - e.created_ns) / 1e9, (now - e.last_seen_ns) / 1e9);

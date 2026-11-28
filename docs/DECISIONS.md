@@ -32,3 +32,6 @@
 | 2026-11-28 | Observe egress with a TC (`sched_cls`) program in the same object as XDP | XDP has no egress hook; same object = shared maps automatically |
 | 2026-11-28 | Classic netlink TC (clsact + filter, fixed handle/priority), not TCX | Persists after loader exits like the XDP attach; unload removes only our filter |
 | 2026-11-28 | `fw load` rolls back the XDP attach if TC attach fails | Never leave a half-loaded firewall |
+| 2026-11-28 | Flags-only TCP state machine, 6 states, no sequence/window validation | Simple and sufficient for policy/SYN-flood work; spoofed RST is a known limitation |
+| 2026-11-28 | Conntrack state updated with 32-bit CAS on a packed state word (BPF ISA v3) | XDP and TC update concurrently; lock-free and works on LRU maps |
+| 2026-11-28 | Makefile is a prerequisite of build outputs | Flag changes must trigger a rebuild |

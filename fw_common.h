@@ -57,6 +57,29 @@ struct ct_key {
     __u8  pad[3];   // always 0
 };
 
+// Simplified TCP connection states (flags only; no sequence-number checks).
+enum ct_state {
+    CT_NONE = 0,
+    CT_SYN_SENT,        // initiator's SYN seen
+    CT_SYN_RECV,        // responder's SYN+ACK seen
+    CT_ESTABLISHED,     // initiator's ACK completed the handshake
+    CT_FIN_WAIT,        // one side has sent FIN
+    CT_CLOSED,          // both FINs, or an RST
+    CT_STATE_MAX,
+};
+
+// ct_entry.state packs the state (low byte) and which sides have sent FIN,
+// so one 32-bit compare-and-swap updates all of it atomically.
+#define CT_STATE_MASK   0x00ffu
+#define CT_FIN_ORIG     0x0100u
+#define CT_FIN_REPLY    0x0200u
+
+// TCP flags in the compact form passed to the state machine.
+#define CT_TCP_SYN  0x01
+#define CT_TCP_ACK  0x02
+#define CT_TCP_FIN  0x04
+#define CT_TCP_RST  0x08
+
 // Per-connection state. "orig" = direction of the packet that created the
 // entry (the initiator -> responder); "reply" = the opposite direction.
 struct ct_entry {
@@ -64,8 +87,9 @@ struct ct_entry {
     __u64 last_seen_ns;
     __u64 pkts_orig;
     __u64 pkts_reply;
+    __u32 state;          // enum ct_state | CT_FIN_* bits; updated with CAS
     __u8  orig_is_lo;     // 1 if the initiator is the (addr_lo, port_lo) side
-    __u8  pad[7];
+    __u8  pad[3];
 };
 
 #define CT_MAX_ENTRIES 65536

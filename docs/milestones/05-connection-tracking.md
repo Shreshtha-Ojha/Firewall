@@ -5,7 +5,8 @@
   SYN (observe only), `fw conntrack`: done, tested on veth0.
 - Step 2 — TC egress program feeds the same table (see our outgoing packets):
   done, tested on veth0.
-- Step 3 — TCP state machine.
+- Step 3 — TCP state machine (flags-based), updated lock-free with
+  compare-and-swap: done, tested on veth0.
 - Step 4 — enforcement (drop packets of unknown connections) + timeouts.
 
 ## Goal
@@ -104,6 +105,56 @@ Both `xdp_fw` and `tc_egress` are in `xdp_fw.c`, so they're in one BPF object.
 All programs of an object reference the *same* map instances, so the TC
 program's writes to `conntrack` are immediately visible to the XDP program.
 
+### Step 3: the TCP state machine
+Packet counts don't say *where* a connection is in its life, but policy
+(step 4) and SYN-flood defence (milestone 6) depend on it: an established
+connection may carry data; a half-open one (SYN, no reply) is what a flood
+creates; a closed one should be forgotten quickly.
+
+```
+            orig SYN                 reply SYN+ACK              orig ACK
+  (none) ───────────▶ SYN_SENT ─────────────────▶ SYN_RECV ───────────▶ ESTABLISHED
+                                                                         │ FIN (either side)
+   RST from either side, in any state ──▶ CLOSED                         ▼
+   both sides' FINs seen (FIN_WAIT) ───▶ CLOSED  ◀────────────────── FIN_WAIT
+   CLOSED + new orig SYN (port reused) ──▶ SYN_SENT
+```
+- "orig" / "reply" = direction relative to the initiator, known from
+  `orig_is_lo`.
+- The ACK that completes the handshake may carry a FIN too, so the FIN check
+  runs after the handshake transitions, not instead of them.
+- **Simplified on purpose.** Linux's conntrack has ~10 TCP states and, more
+  importantly, validates **sequence numbers and windows**: a segment must fall
+  inside the receiver's window to count. We only look at flags, so a blind
+  attacker who guesses the 4-tuple could inject an RST and mark a connection
+  CLOSED. Acceptable for this project; noted as a limitation.
+
+### Step 3: concurrent updates and compare-and-swap
+The XDP program (ingress) and the TC program (egress) can run **at the same
+time on different CPUs** for the same connection. A state update is
+read → compute → write; if two CPUs interleave, one transition is lost:
+```
+CPU A (ingress FIN)          CPU B (egress FIN)
+read state = ESTABLISHED
+                             read state = ESTABLISHED
+write FIN_WAIT|FIN_ORIG
+                             write FIN_WAIT|FIN_REPLY   ← A's FIN lost; never reaches CLOSED
+```
+Options:
+- `bpf_spin_lock` in the map value. Only supported for some map types (plain
+  hash/array and local storage), and per-packet locking costs more.
+- **Compare-and-swap (CAS)** (chosen): `__sync_val_compare_and_swap(p, old, new)`
+  atomically stores `new` only if `*p` still equals `old`, and returns what was
+  there. If it wasn't `old`, someone else updated it: re-read, recompute,
+  retry. Lock-free; works on any map value.
+
+BPF's CAS only works on 32- and 64-bit words, so the state **and** the two
+"FIN seen" bits are packed into one `__u32` (`state` low byte, `CT_FIN_ORIG`
+`0x100`, `CT_FIN_REPLY` `0x200`). One CAS updates all of it consistently.
+
+CAS needs **BPF ISA v3** (`clang -mcpu=v3`, kernel ≥ 5.12). The default ISA
+(v1) only has atomic add; compiling `__sync_val_compare_and_swap` for v1 fails.
+
 ## Files changed
 
 | File | Change | Why |
@@ -113,6 +164,10 @@ program's writes to `conntrack` are immediately visible to the XDP program.
 | `fw.c` | `conntrack` added to pinned maps; `ct_new` stat name; `fw conntrack` / `fw ct` | Inspect the table |
 | `xdp_fw.c` (step 2) | Parsing moved into `parse_ipv4()` + `is_later_fragment()`; new `SEC("tc") tc_egress` | Share parsing; record outgoing packets |
 | `fw.c` (step 2) | `tc_attach_egress()` / `tc_detach_egress()`; load attaches both programs (rolls back XDP if TC fails); unload detaches both | Manage the second hook |
+| `fw_common.h` (step 3) | `enum ct_state`, `CT_STATE_MASK`, `CT_FIN_*`, `CT_TCP_*`; `ct_entry.state` (`__u32`) replaces 4 pad bytes (size still 40) | Packed state for CAS |
+| `xdp_fw.c` (step 3) | `tcp_flags_of()`, `ct_next_state()`, CAS retry loop in `ct_track()`; entries start in `SYN_SENT` | State machine |
+| `Makefile` (step 3) | `-mcpu=v3`; `Makefile` added as a prerequisite | CAS instruction; flag changes force a rebuild |
+| `fw.c` (step 3) | `state` column in `fw ct` | Show state |
 
 ## Code walkthrough
 
@@ -215,6 +270,36 @@ in place (harmless; `sudo tc qdisc del dev veth0 clsact` removes it).
 If TC attach fails after XDP attached, `fw load` detaches XDP again so the
 firewall is never left half-loaded.
 
+### Step 3: state machine code
+
+```c
+static __always_inline __u32 ct_next_state(__u32 cur, int dir_orig, __u8 f)
+```
+A **pure function** of (current packed state, direction, flags). Because it has
+no side effects, the CAS loop can call it again after a failed attempt and get
+the right answer for the new current state.
+
+```c
+#pragma unroll
+for (int i = 0; i < 3; i++) {
+    __u32 old = *(volatile __u32 *)&e->state;
+    __u32 nxt = ct_next_state(old, dir_orig, flags);
+    if (nxt == old) break;
+    if (__sync_val_compare_and_swap(&e->state, old, nxt) == old) break;
+}
+```
+- `volatile` forces a fresh load from the map each attempt; without it the
+  compiler could reuse the first value.
+- `nxt == old` → most packets (data in ESTABLISHED) skip the atomic entirely.
+- 3 attempts, unrolled: the verifier sees straight-line code. Contention is
+  per connection, so failing 3 times in a row is practically impossible; if it
+  did, this packet's transition would be dropped (the next packet retries).
+- In the compiled code this is `w0 = cmpxchg32_32(r1 + 0x20, w0, w6)`: BPF's
+  cmpxchg takes the expected value in, and returns the old value in, `r0`.
+  `0x20` = offset 32 of `state` in `ct_entry`.
+
+## Code walkthrough (continued)
+
 `fw conntrack` walks the LRU map with `bpf_map_get_next_key` (same as
 `fw list`) and prints initiator → responder using `orig_is_lo`.
 
@@ -236,6 +321,10 @@ firewall is never left half-loaded.
 | Classic netlink TC (clsact + filter) | TCX (`bpf_link`) | Persists after loader exits, consistent with the XDP attach |
 | Fixed handle/priority, detach only ours | Destroy the whole clsact hook | Don't remove other people's TC filters |
 | Egress program never drops | Also filter egress | Goal is protecting the host from inbound traffic |
+| Flags-only TCP state machine (6 states) | Full Linux-style tracking with sequence/window validation | Much simpler; enough for policy and SYN-flood work. Limitation: spoofed in-tuple RST/FIN can change state |
+| CAS on a packed 32-bit state | `bpf_spin_lock` | Works on LRU maps, lock-free, cheap when state doesn't change |
+| Pure `ct_next_state()` | Update fields in place | Safe to recompute on CAS retry |
+| 3 unrolled CAS attempts | Unbounded retry loop | Verifier-friendly; contention is per-connection and tiny |
 
 ## Problems hit
 
@@ -253,11 +342,25 @@ firewall is never left half-loaded.
   message. The result was handled correctly — the message was just noise.
   Fix: install a silent libbpf print callback (`libbpf_set_print`) around that
   one query only, so real errors (e.g. verifier logs on load) still print.
+- Step 3: verifier accepted the CAS loop first time. Results: open connection
+  ESTABLISHED (`pkts> 2` SYN+ACK, `pkts< 1` SYN-ACK); finished connection
+  CLOSED (both FINs caught); connection to a closed port CLOSED via RST.
+- Step 3: checking the object with `llvm-objdump -d` showed **no** `cmpxchg`
+  — only `<unknown>` instructions. Not a compiler problem: llvm-objdump
+  decodes BPF as ISA v1 by default and can't name v3 atomics.
+  `llvm-objdump -d --mcpu=v3` shows `w0 = cmpxchg32_32(r1 + 0x20, w0, w6)`
+  six times (3 unrolled attempts × 2 programs).
+- Step 3: `fw load` printed `libbpf: Kernel error message: Exclusivity flag on,
+  cannot modify`. Cause: `unload` leaves the `clsact` qdisc, so
+  `bpf_tc_hook_create` on the next load gets `EEXIST` (accepted by our code)
+  and libbpf logs the kernel's extack text anyway. Fix: mute libbpf around
+  that call too; non-`EEXIST` errors are still reported by `fw`.
 
 ## Known limitations (addressed in later steps)
 
 - ~~XDP sees only ingress~~ — fixed in step 2 by the TC egress program.
-- No TCP state (half-open vs established vs closing) → step 3.
+- ~~No TCP state~~ — step 3. TCP state is flags-only (no sequence-number /
+  window validation).
 - Entries never expire except by LRU eviction → step 4.
 - UDP isn't tracked (UDP parsing is still the milestone 2 exercise).
 
@@ -306,6 +409,32 @@ sudo ./fw ct
 sudo ./fw unload veth0        # detaches XDP and TC
 tc filter show dev veth0 egress   # empty
 ```
+
+### Step 3: states
+
+```bash
+make
+sudo ./fw unload veth0     # ct_entry's meaning changed (same size!) -> fresh maps
+sudo ./fw load veth0
+
+# a connection we keep open, to see ESTABLISHED
+nc -l 9000 &
+sudo ip netns exec test sh -c 'sleep 30 | nc 10.0.0.1 9000' &
+sleep 1; sudo ./fw ct      # 10.0.0.2:<eph> -> 10.0.0.1:9000  ESTABLISHED
+
+# a connection that finishes, to see CLOSED
+sudo ip netns exec test nc -l 9001 &
+echo hi | nc -w1 10.0.0.2 9001
+sudo ./fw ct               # 10.0.0.1:<eph> -> 10.0.0.2:9001  CLOSED
+
+# a SYN to a closed port: the reply is RST
+sudo ip netns exec test sh -c 'nc -w1 10.0.0.1 9999'
+sudo ./fw ct               # 10.0.0.2:<eph> -> 10.0.0.1:9999  CLOSED (via RST)
+```
+Note: libbpf only checks a pinned map's **sizes/type/flags** for
+compatibility, not what the bytes mean. `ct_entry` kept its 40-byte size but
+gained a `state` field, so reusing old pins would silently mix layouts —
+always `fw unload` after changing a shared struct.
 
 ## Viva / interview questions
 
@@ -357,3 +486,21 @@ tc filter show dev veth0 egress   # empty
 15. **Why did the shared parser stop at L3?** XDP must apply source rules
     before passing fragments; moving the fragment check into the parser would
     let fragments from blocked sources through.
+
+16. **Why does conntrack state need atomic updates?** Ingress (XDP) and egress
+    (TC) may update the same entry concurrently on different CPUs; a plain
+    read-modify-write can lose a transition.
+
+17. **How does compare-and-swap work, and what happens when it fails?** It
+    writes the new value only if the old value is unchanged and returns the
+    previous value; on failure you re-read, recompute and retry.
+
+18. **Why pack the FIN bits into the state word?** BPF CAS works on one
+    32/64-bit word; packing makes state + FIN bits change atomically together.
+
+19. **What does `-mcpu=v3` enable?** BPF ISA v3, including atomic
+    compare-and-exchange (and 32-bit jumps); needs kernel ≥ 5.12.
+
+20. **What can an attacker do against a flags-only state machine?** Spoof an
+    RST/FIN with the right 4-tuple to mark a connection CLOSED; sequence-number
+    validation would stop blind attempts.

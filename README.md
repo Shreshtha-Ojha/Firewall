@@ -13,7 +13,7 @@ iptables and nftables.
 | 2 | Safe packet parsing (Ethernet → IPv4 → TCP/UDP) | Done except UDP |
 | 3 | Stateless rules in BPF maps | In progress (CIDR source + TCP port rules; UDP pending) |
 | 4 | User-space control CLI | In progress (load/unload/stats/add/list; del pending) |
-| 5 | Connection tracking | In progress (TCP flows, both directions via XDP + TC egress; observe only) |
+| 5 | Connection tracking | In progress (TCP state machine, both directions via XDP + TC egress; observe only) |
 | 6 | SYN-flood mitigation + rate limiting | — |
 | 7 | Live web dashboard | — |
 | 8 | Attack demo | — |

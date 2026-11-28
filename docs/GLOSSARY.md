@@ -20,6 +20,9 @@ programs, create maps, and read/write maps.
 runs verified programs at hook points in the kernel. "e" (extended) refers to
 the modern version; the names are now used interchangeably.
 
+**BPF ISA versions (`-mcpu=v1/v2/v3`)** — Generations of the BPF
+instruction set; v3 adds atomic compare-and-exchange and 32-bit jumps.
+
 **bpf_printk** — Debug helper that writes a line to the kernel trace buffer
 (`/sys/kernel/debug/tracing/trace_pipe`). Slow; debugging only.
 
@@ -42,6 +45,10 @@ layout at load time. (Not used yet.)
 
 **clsact** — A pseudo-qdisc with no queueing that provides TC ingress and
 egress hook points for classifiers such as BPF programs.
+
+**Compare-and-swap (CAS)** — Atomic instruction that writes a new value only
+if the location still holds an expected old value; the basis of lock-free
+updates. `__sync_val_compare_and_swap` in BPF (ISA v3).
 
 **Conntrack (connection tracking)** — Remembering the state of each network
 connection so later packets can be judged by the connection they belong to.
@@ -108,6 +115,9 @@ prefixes; a lookup returns the most specific stored prefix containing the key.
 **Lifecycle (open / load / attach)** — libbpf's three phases: parse the
 object, create it in the kernel (verifier runs), connect it to a hook.
 
+**Lock-free** — Concurrency technique where threads never block on a lock;
+conflicts are detected (e.g. by CAS failing) and retried.
+
 **Map (BPF map)** — Kernel-managed key/value storage shared between BPF
 programs and user space.
 
@@ -170,6 +180,9 @@ buffer and extra pages; BPF direct access only covers the linear part.
 
 **Stateless / stateful firewall** — Stateless judges each packet alone;
 stateful also uses remembered connection state.
+
+**TCP state machine** — The sequence of states a TCP connection moves
+through (handshake, established, closing), driven by SYN/ACK/FIN/RST flags.
 
 **TC (traffic control)** — Linux's layer for classifying, queueing and
 shaping packets on ingress and egress; hosts TC BPF programs.

@@ -4,7 +4,8 @@
 //      CIDR source rules (LPM trie) + protocol/destination-port rules (hash).
 //  - Milestone 4: shared definitions moved to fw_common.h.
 //  - Milestone 5: connection tracking (step 1: record TCP flows, observe only;
-//      step 2: TC egress program records our outgoing packets too).
+//      step 2: TC egress program records our outgoing packets too;
+//      step 3: TCP state machine, updated lock-free with compare-and-swap).
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/ip.h>
@@ -75,12 +76,49 @@ static __always_inline int port_rule_drops(__u8 proto, __u16 dport)
     return act && *act == ACT_DROP;
 }
 
+static __always_inline __u8 tcp_flags_of(const struct tcphdr *tcp)
+{
+    return (tcp->syn ? CT_TCP_SYN : 0) | (tcp->ack ? CT_TCP_ACK : 0) |
+           (tcp->fin ? CT_TCP_FIN : 0) | (tcp->rst ? CT_TCP_RST : 0);
+}
+
+// Pure function: next packed state (enum ct_state | CT_FIN_* bits) given the
+// current one, the packet's direction and its TCP flags. No side effects, so
+// it can be recomputed safely when a compare-and-swap has to retry.
+static __always_inline __u32 ct_next_state(__u32 cur, int dir_orig, __u8 f)
+{
+    __u32 s    = cur & CT_STATE_MASK;
+    __u32 fins = cur & (CT_FIN_ORIG | CT_FIN_REPLY);
+
+    if (f & CT_TCP_RST)                         // either side aborts
+        return CT_CLOSED | fins;
+
+    if (s == CT_CLOSED) {
+        // Port reuse: a fresh SYN from the initiator starts over.
+        if (dir_orig && (f & CT_TCP_SYN) && !(f & CT_TCP_ACK))
+            return CT_SYN_SENT;
+        return cur;
+    }
+
+    if (s == CT_SYN_SENT && !dir_orig && (f & CT_TCP_SYN) && (f & CT_TCP_ACK))
+        s = CT_SYN_RECV;                        // responder's SYN+ACK
+    else if (s == CT_SYN_RECV && dir_orig && (f & CT_TCP_ACK) && !(f & CT_TCP_SYN))
+        s = CT_ESTABLISHED;                     // initiator's ACK
+    // (no else: the handshake-completing ACK may itself carry a FIN)
+
+    if ((s == CT_ESTABLISHED || s == CT_FIN_WAIT) && (f & CT_TCP_FIN)) {
+        fins |= dir_orig ? CT_FIN_ORIG : CT_FIN_REPLY;
+        s = (fins == (CT_FIN_ORIG | CT_FIN_REPLY)) ? CT_CLOSED : CT_FIN_WAIT;
+    }
+    return s | fins;
+}
+
 // Record a packet in the connection table. Addresses/ports in network order.
-// Existing flow: update last-seen time and per-direction packet counter.
-// Unknown flow: create an entry only if this packet opens a connection
-// (is_new, i.e. a TCP SYN without ACK), so stray packets can't fill the table.
+// Existing flow: update last-seen time, per-direction packet counter, and
+// TCP state. Unknown flow: create an entry only if this packet opens a
+// connection (SYN without ACK), so stray packets can't fill the table.
 static __always_inline void ct_track(__u8 proto, __u32 saddr, __u16 sport,
-                                     __u32 daddr, __u16 dport, int is_new)
+                                     __u32 daddr, __u16 dport, __u8 flags)
 {
     // Normalise: smaller (addr, port) endpoint goes in the "lo" slot. Any
     // consistent total order works, so we compare the raw network-order
@@ -103,20 +141,38 @@ static __always_inline void ct_track(__u8 proto, __u32 saddr, __u16 sport,
         // Plain store: if two CPUs race, either timestamp is fine.
         e->last_seen_ns = now;
         // Same side as the initiator -> original direction.
-        if (src_is_lo == e->orig_is_lo)
+        int dir_orig = (src_is_lo == e->orig_is_lo);
+        if (dir_orig)
             __sync_fetch_and_add(&e->pkts_orig, 1);
         else
             __sync_fetch_and_add(&e->pkts_reply, 1);
+
+        // XDP (ingress) and TC (egress) may update the same entry at the
+        // same time on different CPUs. Compare-and-swap: write the new state
+        // only if nobody changed it since we read it; otherwise re-read and
+        // recompute. 3 attempts is plenty (contention is per connection).
+        #pragma unroll
+        for (int i = 0; i < 3; i++) {
+            // volatile: force a fresh load from the map on every attempt
+            __u32 old = *(volatile __u32 *)&e->state;
+            __u32 nxt = ct_next_state(old, dir_orig, flags);
+            if (nxt == old)
+                break;                          // nothing to change
+            if (__sync_val_compare_and_swap(&e->state, old, nxt) == old)
+                break;                          // we won
+        }
         return;
     }
 
-    if (!is_new)
+    // Only a SYN without ACK may create an entry.
+    if (!(flags & CT_TCP_SYN) || (flags & CT_TCP_ACK))
         return;
 
     struct ct_entry new_e = {
         .created_ns   = now,
         .last_seen_ns = now,
         .pkts_orig    = 1,
+        .state        = CT_SYN_SENT,
         .orig_is_lo   = src_is_lo,
     };
     // BPF_NOEXIST: if another CPU inserted the same flow a moment ago
@@ -229,7 +285,7 @@ int xdp_fw(struct xdp_md *ctx)
         }
         // Only packets that survived the rules create/update state.
         ct_track(IPPROTO_TCP, ip->saddr, tcp->source, ip->daddr, tcp->dest,
-                 tcp->syn && !tcp->ack);
+                 tcp_flags_of(tcp));
         // Ports are big-endian too; convert only for printing.
         bpf_printk("tcp %pI4:%u -> %pI4:%u",
                    &ip->saddr, bpf_ntohs(tcp->source),
@@ -288,7 +344,7 @@ int tc_egress(struct __sk_buff *skb)
         return TC_ACT_OK;
 
     ct_track(IPPROTO_TCP, ip->saddr, tcp->source, ip->daddr, tcp->dest,
-             tcp->syn && !tcp->ack);
+             tcp_flags_of(tcp));
     return TC_ACT_OK;   // continue normally
 }
 
