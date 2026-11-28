@@ -17,3 +17,8 @@
 | 2026-11-28 | Rule tables combine by "any DROP drops"; source PASS only overrides source DROP | An exception to a subnet block shouldn't disable port rules |
 | 2026-11-28 | Malformed packets now dropped (was passed) | Passing them lets truncated packets bypass port rules |
 | 2026-11-28 | Non-first IP fragments passed without L4 inspection | Their "ports" are payload bytes; first fragment is still filtered |
+| 2026-11-28 | Control tool uses a libbpf skeleton (BPF object embedded) | Self-contained binary, typed accessors |
+| 2026-11-28 | Shared `fw_common.h` for map layouts | Kernel/user layout mismatch makes lookups silently miss |
+| 2026-11-28 | Maps pinned under `/sys/fs/bpf/xdp_fw`, pin paths set by the loader | Separate CLI invocations must find the same maps; BPF code stays loader-agnostic |
+| 2026-11-28 | Attach via netlink (`bpf_xdp_attach`) with `UPDATE_IF_NOEXIST`, not `bpf_link` | Attachment persists after the loader exits; never clobber an existing program |
+| 2026-11-28 | `fw unload` removes pinned maps (rules are not persisted) | Predictable clean slate; persistence can come later |

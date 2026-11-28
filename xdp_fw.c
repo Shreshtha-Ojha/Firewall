@@ -2,6 +2,7 @@
 //  - Milestone 2: verifier-safe parsing Ethernet -> IPv4 -> TCP/UDP.
 //  - Milestone 3: stateless rules from BPF maps:
 //      CIDR source rules (LPM trie) + protocol/destination-port rules (hash).
+//  - Milestone 4: shared definitions moved to fw_common.h.
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/ip.h>
@@ -10,27 +11,11 @@
 #include <linux/udp.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
-
-enum stat_idx {
-    STAT_NON_IPV4 = 0,  // ARP, IPv6, ...
-    STAT_TCP,
-    STAT_UDP,
-    STAT_ICMP,
-    STAT_OTHER_L4,
-    STAT_MALFORMED,     // truncated / bogus headers
-    STAT_DROPPED,       // dropped by a rule
-    STAT_FRAGMENT,      // non-first IP fragment (no L4 header to inspect)
-    STAT_MAX,
-};
+#include "fw_common.h"
 
 // Fragment-offset bits of iphdr->frag_off (host order; the kernel's own
 // IP_OFFSET lives in a non-uapi header, so we define it here).
 #define IP_FRAG_OFFSET 0x1FFF
-
-enum action {
-    ACT_PASS = 0,
-    ACT_DROP = 1,
-};
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -38,14 +23,6 @@ struct {
     __type(key, __u32);
     __type(value, __u64);
 } stats SEC(".maps");
-
-// LPM trie key. The layout is fixed by the kernel: a u32 prefix length
-// (host byte order) followed by the address bytes (network byte order,
-// because the trie matches bits from the most significant end).
-struct lpm_v4_key {
-    __u32 prefixlen;
-    __u32 addr;
-};
 
 // Source-address rules, e.g. 10.0.0.0/24 -> DROP, 10.0.0.5/32 -> PASS.
 // A lookup returns the value of the LONGEST matching prefix.
@@ -58,15 +35,7 @@ struct {
     __uint(map_flags, BPF_F_NO_PREALLOC);   // required for LPM tries
 } src_rules SEC(".maps");
 
-// Protocol + destination-port rule key, e.g. {IPPROTO_TCP, 22} -> DROP.
-// `pad` is explicit so there are no hidden padding bytes: the map hashes
-// every key byte, and the verifier rejects uninitialised stack bytes.
-struct port_key {
-    __u8  proto;    // IPPROTO_TCP / IPPROTO_UDP
-    __u8  pad;      // always 0
-    __u16 dport;    // NETWORK byte order, as in the packet
-};
-
+// Protocol + destination-port rules, e.g. {IPPROTO_TCP, 0, 22} -> DROP.
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 1024);

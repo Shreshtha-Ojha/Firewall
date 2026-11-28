@@ -12,7 +12,7 @@ iptables and nftables.
 | 1 | Toolchain + XDP packet counter | Done |
 | 2 | Safe packet parsing (Ethernet → IPv4 → TCP/UDP) | Done except UDP |
 | 3 | Stateless rules in BPF maps | In progress (CIDR source + TCP port rules; UDP pending) |
-| 4 | User-space control CLI | — |
+| 4 | User-space control CLI | In progress (load/unload/stats) |
 | 5 | Connection tracking | — |
 | 6 | SYN-flood mitigation + rate limiting | — |
 | 7 | Live web dashboard | — |
@@ -29,13 +29,14 @@ iptables and nftables.
 
 ```bash
 sudo ./setup_net.sh            # veth0 (10.0.0.1) <-> veth1 (10.0.0.2, netns "test")
-clang -O2 -g -target bpf -I/usr/include/x86_64-linux-gnu -c xdp_fw.c -o xdp_fw.o
-sudo ip link set dev veth0 xdpgeneric obj xdp_fw.o sec xdp
+make                           # builds xdp_fw.o, xdp_fw.skel.h, fw
+sudo ./fw load veth0           # attach (generic XDP), pin maps in /sys/fs/bpf/xdp_fw
+sudo ./fw stats
+sudo ./fw unload veth0         # detach and remove maps (rules are lost)
 ```
-Detach with `sudo ip link set dev veth0 xdpgeneric off`; remove the network
-with `sudo ./setup_net.sh down`.
+Remove the network with `sudo ./setup_net.sh down`.
 
-## Usage (until the CLI exists)
+## Rules (raw bpftool, until `fw add/del` exist)
 
 Source rules are CIDR prefixes (longest match wins); port rules match
 (protocol, destination port). No match = allow; DROP from either table drops.
@@ -58,7 +59,8 @@ sudo bpftool map dump name stats   # 0 non-IPv4, 1 TCP, 2 UDP, 3 ICMP, 4 other, 
 - [Decision log](docs/DECISIONS.md)
 - Milestones: [1](docs/milestones/01-toolchain-and-packet-counter.md) ·
   [2](docs/milestones/02-packet-parsing.md) ·
-  [3](docs/milestones/03-stateless-rules.md)
+  [3](docs/milestones/03-stateless-rules.md) ·
+  [4](docs/milestones/04-control-cli.md)
 
 ## Results
 

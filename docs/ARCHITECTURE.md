@@ -1,6 +1,6 @@
 # Architecture
 
-_Current as of milestone 3, step 3 (UDP port rules pending)._
+_Current as of milestone 4, step 1 (UDP port rules pending)._
 
 ## Components
 
@@ -8,8 +8,31 @@ _Current as of milestone 3, step 3 (UDP port rules pending)._
 |---|---|---|
 | `xdp_fw.c` → `xdp_fw.o` | Kernel, XDP hook on `veth0` (generic mode) | Parses each received packet, applies rules, returns a verdict, updates counters |
 | BPF maps (`stats`, `src_rules`, `port_rules`) | Kernel memory | Shared state between the program and user space |
-| `bpftool` / `ip` | User space | Load/attach the program; read and write maps (a dedicated CLI replaces raw `bpftool` in milestone 4) |
+| `fw_common.h` | Both | Shared map key/value layouts, actions, stat indices |
+| `fw` (`fw.c` + generated `xdp_fw.skel.h`) | User space (root) | Loads/attaches the program (BPF object embedded), pins maps, reads stats; rule commands next |
+| `/sys/fs/bpf/xdp_fw/` | bpffs | Pinned maps: how separate `fw` invocations find the same maps |
+| `bpftool` | User space | Still used for rule edits until `fw add/del` exist; debugging |
 | `setup_net.sh` | User space (root) | Creates the test network |
+
+## Build pipeline
+
+```
+xdp_fw.c + fw_common.h --clang -target bpf--> xdp_fw.o
+xdp_fw.o --bpftool gen skeleton--> xdp_fw.skel.h   (embeds xdp_fw.o)
+fw.c + fw_common.h + xdp_fw.skel.h --cc -lbpf--> fw
+```
+
+## Control plane
+
+```mermaid
+flowchart LR
+    L["fw load veth0"] -- "open/load (verifier)" --> K[(kernel: xdp_fw prog + maps)]
+    L -- pin --> P["/sys/fs/bpf/xdp_fw/{stats,src_rules,port_rules}"]
+    L -- "bpf_xdp_attach (netlink)" --> V[veth0 XDP hook]
+    S["fw stats"] -- bpf_obj_get --> P
+    P -. refers to .-> K
+    U["fw unload veth0"] -- detach + unlink pins --> V
+```
 
 ## Test topology
 
