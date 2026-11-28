@@ -34,3 +34,35 @@ Goal: a high-performance stateful firewall in eBPF/XDP, benchmarked against ipta
 - Show me commands that need sudo and let me run them myself.
 - Keep a setup script (setup_net.sh) that recreates the test network.
 - Commit to git after each working step with a clear message.
+
+## Documentation (maintain after EVERY milestone)
+
+Keep docs in /docs. Update them as part of finishing each milestone;
+a milestone is not done until its docs are written.
+
+1. docs/milestones/NN-<name>.md: one file per milestone, containing:
+   - Goal: what this milestone adds and why it's needed
+   - Concepts: the theory needed to understand it (networking, eBPF, kernel),
+     explained from scratch for someone new to kernel programming
+   - Files changed: every file created/modified, with what changed and why
+   - Code walkthrough: key code sections, explained line by line where non-obvious,
+     especially verifier-related constraints
+   - Design decisions: choices made, alternatives considered, and why rejected
+   - Problems hit: errors encountered during development and how they were fixed
+   - How to test it: exact commands and expected output
+   - Viva/interview questions: 8-10 questions an examiner or interviewer could ask
+     about this milestone, with model answers
+
+2. docs/ARCHITECTURE.md: the current big picture: components, data flow
+   (packet path from NIC to decision), maps and what they store. Keep it updated;
+   include ASCII or Mermaid diagrams.
+
+3. docs/GLOSSARY.md: every technical term introduced (XDP, verifier, map,
+   BTF, CO-RE, conntrack, ...) with a short plain-English definition.
+
+4. docs/DECISIONS.md: a running log: date, decision, reason.
+
+5. README.md: project overview, setup, usage, results (kept user-facing).
+
+Write docs for a reader who will study them later as course material:
+clear, ordered from fundamentals upward, no unexplained jargon.
