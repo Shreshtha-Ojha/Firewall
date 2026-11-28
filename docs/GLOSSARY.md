@@ -1,0 +1,123 @@
+# Glossary
+
+Alphabetical. Plain-English definitions of every term used in this project.
+
+**ARP (Address Resolution Protocol)** — How a host finds the MAC (hardware)
+address for an IPv4 address on the local network. Must never be blocked by
+accident, or IPv4 stops working.
+
+**Atomic operation** — A read-modify-write (like "add 1") that can't be
+interrupted halfway by another CPU. `__sync_fetch_and_add` in BPF.
+
+**Big-endian / little-endian** — The order bytes of a multi-byte number are
+stored in. Big-endian: most significant byte first (used on the network).
+Little-endian: least significant first (x86 CPUs).
+
+**bpf() system call** — The single kernel entry point user space uses to load
+programs, create maps, and read/write maps.
+
+**BPF / eBPF** — A small virtual instruction set and in-kernel runtime that
+runs verified programs at hook points in the kernel. "e" (extended) refers to
+the modern version; the names are now used interchangeably.
+
+**bpf_printk** — Debug helper that writes a line to the kernel trace buffer
+(`/sys/kernel/debug/tracing/trace_pipe`). Slow; debugging only.
+
+**bpftool** — Official command-line tool to inspect and manipulate BPF
+programs and maps.
+
+**BTF (BPF Type Format)** — Compact type information (struct layouts, etc.)
+embedded in BPF objects and the kernel (`/sys/kernel/btf/vmlinux`). Lets
+loaders and tools understand map key/value types.
+
+**CIDR** — Notation for an address range as `address/prefix-length`:
+`10.0.0.0/24` = all addresses sharing the first 24 bits with 10.0.0.0.
+
+**CO-RE (Compile Once, Run Everywhere)** — libbpf technique that uses BTF to
+adjust a compiled program's struct field offsets to the running kernel's
+layout at load time. (Not used yet.)
+
+**Conntrack (connection tracking)** — Remembering the state of each network
+connection so later packets can be judged by the connection they belong to.
+(Milestone 5.)
+
+**Default allow / default deny** — What a firewall does with a packet that
+matches no rule: pass it (allow) or drop it (deny).
+
+**ELF section** — A named region inside a compiled object file. BPF loaders
+use section names (`xdp`, `.maps`, `license`) to find programs and maps.
+
+**EtherType** — 16-bit Ethernet header field (`h_proto`) naming the payload
+protocol: `0x0800` IPv4, `0x86DD` IPv6, `0x0806` ARP.
+
+**Fragment (IP fragment)** — A piece of an IP packet that was split because it
+was too big for a link. Only the first fragment carries the TCP/UDP header.
+
+**Generic XDP (xdpgeneric / SKB mode)** — XDP run by the kernel after the
+`sk_buff` is created. Works everywhere; slower than native.
+
+**Hash map (`BPF_MAP_TYPE_HASH`)** — Map storing arbitrary keys with O(1)
+average lookup; only inserted keys use memory.
+
+**Helper function** — A kernel function a BPF program may call
+(e.g. `bpf_map_lookup_elem`). The set available depends on program type.
+
+**Hook point** — A place in the kernel where a BPF program can be attached and
+run (XDP, TC, kprobes, ...).
+
+**IHL (Internet Header Length)** — 4-bit IPv4 field: header length in 32-bit
+words (5–15 → 20–60 bytes).
+
+**Ingress / egress** — Incoming / outgoing traffic on an interface. XDP only
+handles ingress.
+
+**JIT (Just-In-Time compilation)** — Translating BPF bytecode to native machine
+code at load time for speed.
+
+**libbpf** — The standard C library for loading BPF objects, creating maps and
+attaching programs.
+
+**LPM trie / Longest-prefix match** — A map (`BPF_MAP_TYPE_LPM_TRIE`) storing
+prefixes; a lookup returns the most specific stored prefix containing the key.
+
+**Map (BPF map)** — Kernel-managed key/value storage shared between BPF
+programs and user space.
+
+**Native XDP (driver mode)** — XDP run inside the NIC driver before any
+`sk_buff` allocation. Fastest mode; not available on WSL2.
+
+**Netfilter / iptables / nftables** — The traditional Linux firewall framework
+and its two rule tools. They run later in the stack than XDP; our benchmark
+baseline.
+
+**Network byte order** — Big-endian; the byte order of numbers in packet
+headers. Convert with `ntohs`/`htons` (16-bit), `ntohl`/`htonl` (32-bit).
+
+**Network namespace (netns)** — An isolated copy of the network stack with its
+own interfaces and routes. Used to simulate a second machine.
+
+**Per-CPU map** — Map variant where each CPU has its own copy of each value,
+avoiding contention; user space sums the copies.
+
+**Prefix length** — Number of leading address bits a CIDR rule fixes (`/24`).
+
+**RCU (Read-Copy-Update)** — Kernel synchronisation scheme where updates
+publish a new copy and free the old one only after current readers finish, so
+readers never block or see half-written data.
+
+**sk_buff (skb)** — The kernel's per-packet data structure for the regular
+network stack. Allocating it is a major per-packet cost that native XDP avoids.
+
+**Stateless / stateful firewall** — Stateless judges each packet alone;
+stateful also uses remembered connection state.
+
+**veth pair** — Two virtual Ethernet interfaces connected like a cable.
+
+**Verifier** — The kernel component that statically proves a BPF program is
+safe (bounded, memory-safe, uses only allowed helpers) before it can load.
+
+**XDP (eXpress Data Path)** — The earliest hook in the receive path; a BPF
+program there returns a verdict for each packet.
+
+**XDP actions** — Program return values: `XDP_PASS`, `XDP_DROP`, `XDP_TX`,
+`XDP_REDIRECT`, `XDP_ABORTED`.

@@ -1,0 +1,62 @@
+# XDP Stateful Firewall
+
+A high-performance firewall written in eBPF and attached at the XDP hook, the
+earliest point in the Linux receive path. The goal is stateful filtering
+(connection tracking, SYN-flood mitigation, rate limiting) benchmarked against
+iptables and nftables.
+
+## Status
+
+| # | Milestone | Status |
+|---|---|---|
+| 1 | Toolchain + XDP packet counter | Done |
+| 2 | Safe packet parsing (Ethernet → IPv4 → TCP/UDP) | Done except UDP |
+| 3 | Stateless rules in BPF maps | In progress (CIDR source rules done) |
+| 4 | User-space control CLI | — |
+| 5 | Connection tracking | — |
+| 6 | SYN-flood mitigation + rate limiting | — |
+| 7 | Live web dashboard | — |
+| 8 | Attack demo | — |
+| 9 | Benchmarks vs iptables/nftables | — |
+| 10 | Report, diagrams, demo video | — |
+
+## Requirements
+
+- Linux kernel with BTF (developed on WSL2, kernel 6.6; XDP in generic mode)
+- clang/LLVM, libbpf-dev, bpftool, iproute2
+
+## Setup
+
+```bash
+sudo ./setup_net.sh            # veth0 (10.0.0.1) <-> veth1 (10.0.0.2, netns "test")
+clang -O2 -g -target bpf -I/usr/include/x86_64-linux-gnu -c xdp_fw.c -o xdp_fw.o
+sudo ip link set dev veth0 xdpgeneric obj xdp_fw.o sec xdp
+```
+Detach with `sudo ip link set dev veth0 xdpgeneric off`; remove the network
+with `sudo ./setup_net.sh down`.
+
+## Usage (until the CLI exists)
+
+Rules are CIDR source prefixes; the longest match wins; no match = allow.
+
+```bash
+# drop 10.0.0.0/24      key = prefixlen (LE u32) + address (network order)
+sudo bpftool map update name src_rules key hex 18 00 00 00 0a 00 00 00 value hex 01 00 00 00
+# allow 10.0.0.2/32 as an exception
+sudo bpftool map update name src_rules key hex 20 00 00 00 0a 00 00 02 value hex 00 00 00 00
+sudo bpftool map dump name src_rules
+sudo bpftool map dump name stats   # 0 non-IPv4, 1 TCP, 2 UDP, 3 ICMP, 4 other, 5 malformed, 6 dropped
+```
+
+## Documentation
+
+- [Architecture](docs/ARCHITECTURE.md)
+- [Glossary](docs/GLOSSARY.md)
+- [Decision log](docs/DECISIONS.md)
+- Milestones: [1](docs/milestones/01-toolchain-and-packet-counter.md) ·
+  [2](docs/milestones/02-packet-parsing.md) ·
+  [3](docs/milestones/03-stateless-rules.md)
+
+## Results
+
+Benchmarks pending (milestone 9).

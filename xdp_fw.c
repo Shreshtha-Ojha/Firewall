@@ -1,6 +1,6 @@
 // XDP firewall.
 //  - Milestone 2: verifier-safe parsing Ethernet -> IPv4 -> TCP/UDP.
-//  - Milestone 3: stateless rules from BPF maps (step 1: source-IP blocklist).
+//  - Milestone 3: stateless rules from BPF maps (step 2: CIDR source rules via LPM trie).
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/ip.h>
@@ -60,7 +60,7 @@ static __always_inline void count(__u32 idx)
 }
 
 SEC("xdp")
-int xdp_parse(struct xdp_md *ctx)
+int xdp_fw(struct xdp_md *ctx)
 {
     // ctx->data / data_end are __u32 in the uapi struct; the kernel rewrites
     // these loads into real pointers. The (long) cast is the standard idiom.
