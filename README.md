@@ -20,11 +20,23 @@ iptables and nftables.
 | 9 | Benchmarks vs iptables/nftables | — |
 | 10 | Report, diagrams, demo video | — |
 
-### Next session
-1. Install `hping3` and run the milestone 5 step 4 test plan
-   ([docs/milestones/05-connection-tracking.md](docs/milestones/05-connection-tracking.md#step-4-enforcement-and-timeouts-not-yet-run)).
-2. Open exercises: UDP parsing in `xdp_fw.c`, `fw del` in `fw.c`.
-3. Milestone 6: SYN-flood mitigation + per-IP rate limiting.
+### Next session: fix known weak points before milestone 6
+1. **UDP is unfiltered.** The UDP case in `xdp_fw.c` is still a TODO, so
+   `fw add port udp …` is accepted but has no effect. (Exercise.)
+2. **`fw del` not implemented.** (Exercise.)
+3. **Milestone 5 step 4 is untested**, and it's the first code that drops
+   traffic based on state. Run the test plan in
+   [docs/milestones/05-connection-tracking.md](docs/milestones/05-connection-tracking.md#step-4-enforcement-and-timeouts-not-yet-run)
+   (needs `hping3`).
+4. **`bpf_printk` runs on every TCP packet.** Put it behind a debug flag or
+   remove it before any benchmark (milestone 9).
+5. **IPv6 bypasses the firewall.** Non-IPv4 is passed so ARP works. Either drop
+   IPv6 by default (keep ARP) or document it as a known limitation.
+6. **No automated tests.** Add `tests/run.sh`: set up the network, load the
+   firewall, send specific packets (hping3/scapy), assert stats counters.
+7. **Strict pickup kills existing connections** on `fw load`. Harmless on veth;
+   on a real interface it would cut an SSH session. Add an optional loose
+   pickup mode.
 
 ## Requirements
 
