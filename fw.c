@@ -1,7 +1,8 @@
 // fw: user-space control tool for the XDP firewall.
 //
-//   fw load <ifname>     load xdp_fw, pin its maps, attach (generic mode)
-//   fw unload <ifname>   detach and remove the pinned maps
+//   fw load <ifname>     load, pin maps, attach xdp_fw (ingress, generic XDP)
+//                        and tc_egress (TC egress)
+//   fw unload <ifname>   detach both and remove the pinned maps
 //   fw stats             print packet counters
 //   fw add src <a.b.c.d/len> <drop|pass>
 //   fw add port <tcp|udp> <port> <drop|pass>
@@ -19,6 +20,7 @@
 // happens here, once, when a human types a rule.
 #include <arpa/inet.h>         // inet_pton, inet_ntop, htons, ntohs
 #include <errno.h>
+#include <stdarg.h>
 #include <net/if.h>
 #include <netinet/in.h>        // IPPROTO_TCP, IPPROTO_UDP
 #include <stdio.h>
@@ -62,6 +64,59 @@ static int ifindex_of(const char *ifname)
     if (!idx)
         fprintf(stderr, "unknown interface '%s'\n", ifname);
     return (int)idx;
+}
+
+// Our TC filter's identity on the egress hook. Fixed values let unload find
+// and remove exactly our filter without touching anyone else's.
+#define TC_HANDLE   1
+#define TC_PRIORITY 1
+
+static int tc_attach_egress(int ifindex, int prog_fd)
+{
+    // The hook = the clsact qdisc on this interface, which holds TC BPF
+    // programs for ingress and egress. Create it if it doesn't exist yet.
+    LIBBPF_OPTS(bpf_tc_hook, hook, .ifindex = ifindex, .attach_point = BPF_TC_EGRESS);
+    int err = bpf_tc_hook_create(&hook);
+    if (err && err != -EEXIST)
+        return err;
+
+    // No BPF_TC_F_REPLACE flag: fails with -EEXIST if our filter is already
+    // there, mirroring XDP_FLAGS_UPDATE_IF_NOEXIST.
+    LIBBPF_OPTS(bpf_tc_opts, opts, .handle = TC_HANDLE, .priority = TC_PRIORITY,
+                .prog_fd = prog_fd);
+    return bpf_tc_attach(&hook, &opts);
+}
+
+// libbpf print callback that discards everything. Used only around calls
+// whose failure is an expected answer, not an error.
+static int silent_print(enum libbpf_print_level level, const char *fmt, va_list ap)
+{
+    (void)level; (void)fmt; (void)ap;
+    return 0;
+}
+
+// Returns the attached prog id (0 if none) via *prog_id; detaches if present.
+static int tc_detach_egress(int ifindex, __u32 *prog_id)
+{
+    LIBBPF_OPTS(bpf_tc_hook, hook, .ifindex = ifindex, .attach_point = BPF_TC_EGRESS);
+    LIBBPF_OPTS(bpf_tc_opts, opts, .handle = TC_HANDLE, .priority = TC_PRIORITY);
+
+    *prog_id = 0;
+    // Query first: detaching something that isn't there gives errors that
+    // vary (no qdisc vs no filter), and we want a clear message instead.
+    // "Not attached" comes back as a netlink error (e.g. "Parent Qdisc doesn't
+    // exists" when there's no clsact yet), which libbpf would log to stderr.
+    // It's an expected answer here, so mute libbpf for this one call.
+    libbpf_print_fn_t old_print = libbpf_set_print(silent_print);
+    int q = bpf_tc_query(&hook, &opts);
+    libbpf_set_print(old_print);
+    if (q)
+        return 0;                    // nothing of ours attached
+    *prog_id = opts.prog_id;
+
+    // Detach requires handle + priority set and prog_fd/prog_id/flags zero.
+    LIBBPF_OPTS(bpf_tc_opts, del, .handle = TC_HANDLE, .priority = TC_PRIORITY);
+    return bpf_tc_detach(&hook, &del);
 }
 
 static int cmd_load(const char *ifname)
@@ -111,10 +166,22 @@ static int cmd_load(const char *ifname)
         goto fail;
     }
 
-    printf("attached xdp_fw to %s (generic mode), maps pinned in %s\n",
-           ifname, PIN_DIR);
-    // Closing our fds is fine: the interface keeps the program alive and the
-    // pins keep the maps alive.
+    err = tc_attach_egress(ifindex, bpf_program__fd(skel->progs.tc_egress));
+    if (err) {
+        fprintf(stderr, "failed to attach TC egress program to %s: %s\n",
+                ifname, strerror(-err));
+        if (err == -EEXIST)
+            fprintf(stderr, "a TC filter with our handle/priority already "
+                            "exists; run: fw unload %s\n", ifname);
+        // Roll back so we don't leave a half-loaded firewall behind.
+        bpf_xdp_detach(ifindex, XDP_FLAGS_SKB_MODE, NULL);
+        goto fail;
+    }
+
+    printf("attached to %s: xdp_fw (ingress, generic XDP), tc_egress (TC egress); "
+           "maps pinned in %s\n", ifname, PIN_DIR);
+    // Closing our fds is fine: the interface keeps both programs alive (XDP
+    // attachment, TC filter) and the pins keep the maps alive.
     xdp_fw__destroy(skel);
     return 0;
 
@@ -140,6 +207,17 @@ static int cmd_unload(const char *ifname)
         rc = 1;
     }
 
+    __u32 tc_id = 0;
+    err = tc_detach_egress(ifindex, &tc_id);
+    if (err) {
+        fprintf(stderr, "failed to detach TC egress program: %s\n", strerror(-err));
+        rc = 1;
+    } else if (!tc_id) {
+        printf("no TC egress program of ours on %s\n", ifname);
+    } else {
+        printf("detached TC egress prog id %u\n", tc_id);
+    }
+
     // Removing the pin drops the last reference, so the kernel frees the map
     // (and every rule in it).
     for (size_t i = 0; i < N_MAPS; i++) {
@@ -153,7 +231,7 @@ static int cmd_unload(const char *ifname)
     rmdir(PIN_DIR);   // only succeeds once empty; ignore failure
 
     if (!rc && prog_id)
-        printf("detached prog id %u from %s, removed pinned maps\n", prog_id, ifname);
+        printf("detached XDP prog id %u from %s, removed pinned maps\n", prog_id, ifname);
     else if (!rc)
         printf("removed any pinned maps\n");
     return rc;

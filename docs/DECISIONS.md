@@ -29,3 +29,6 @@
 | 2026-11-28 | Conntrack map is `LRU_HASH` | A full `HASH` rejects inserts, so a flood would block all new tracking |
 | 2026-11-28 | Conntrack entries created only by TCP SYN without ACK, after rule checks | Stray or dropped packets can't fill the table |
 | 2026-11-28 | `_Static_assert` on every shared key/value size | Hidden padding breaks the build instead of lookups |
+| 2026-11-28 | Observe egress with a TC (`sched_cls`) program in the same object as XDP | XDP has no egress hook; same object = shared maps automatically |
+| 2026-11-28 | Classic netlink TC (clsact + filter, fixed handle/priority), not TCX | Persists after loader exits like the XDP attach; unload removes only our filter |
+| 2026-11-28 | `fw load` rolls back the XDP attach if TC attach fails | Never leave a half-loaded firewall |

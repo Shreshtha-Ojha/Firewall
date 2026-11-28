@@ -13,7 +13,7 @@ iptables and nftables.
 | 2 | Safe packet parsing (Ethernet → IPv4 → TCP/UDP) | Done except UDP |
 | 3 | Stateless rules in BPF maps | In progress (CIDR source + TCP port rules; UDP pending) |
 | 4 | User-space control CLI | In progress (load/unload/stats/add/list; del pending) |
-| 5 | Connection tracking | In progress (TCP flows recorded, observe only) |
+| 5 | Connection tracking | In progress (TCP flows, both directions via XDP + TC egress; observe only) |
 | 6 | SYN-flood mitigation + rate limiting | — |
 | 7 | Live web dashboard | — |
 | 8 | Attack demo | — |
@@ -30,9 +30,9 @@ iptables and nftables.
 ```bash
 sudo ./setup_net.sh            # veth0 (10.0.0.1) <-> veth1 (10.0.0.2, netns "test")
 make                           # builds xdp_fw.o, xdp_fw.skel.h, fw
-sudo ./fw load veth0           # attach (generic XDP), pin maps in /sys/fs/bpf/xdp_fw
+sudo ./fw load veth0           # attach XDP (ingress) + TC (egress), pin maps in /sys/fs/bpf/xdp_fw
 sudo ./fw stats
-sudo ./fw unload veth0         # detach and remove maps (rules are lost)
+sudo ./fw unload veth0         # detach both and remove maps (rules are lost)
 ```
 Remove the network with `sudo ./setup_net.sh down`.
 

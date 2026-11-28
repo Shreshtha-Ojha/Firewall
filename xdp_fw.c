@@ -1,15 +1,17 @@
-// XDP firewall.
+// XDP firewall (ingress) + TC egress observer, sharing one set of maps.
 //  - Milestone 2: verifier-safe parsing Ethernet -> IPv4 -> TCP/UDP.
 //  - Milestone 3: stateless rules from BPF maps:
 //      CIDR source rules (LPM trie) + protocol/destination-port rules (hash).
 //  - Milestone 4: shared definitions moved to fw_common.h.
-//  - Milestone 5: connection tracking (step 1: record TCP flows, observe only).
+//  - Milestone 5: connection tracking (step 1: record TCP flows, observe only;
+//      step 2: TC egress program records our outgoing packets too).
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/ip.h>
 #include <linux/in.h>
 #include <linux/tcp.h>
 #include <linux/udp.h>
+#include <linux/pkt_cls.h>      // TC_ACT_OK
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
 #include "fw_common.h"
@@ -123,6 +125,52 @@ static __always_inline void ct_track(__u8 proto, __u32 saddr, __u16 sport,
         count(STAT_CT_NEW);
 }
 
+enum parse_result {
+    PARSE_OK = 0,
+    PARSE_NON_IPV4,
+    PARSE_MALFORMED,
+};
+
+// Parse Ethernet -> IPv4, shared by the XDP and TC programs. On PARSE_OK,
+// *ipp points at the IPv4 header and *l4p just past it (header length taken
+// from IHL). Stops at L3 on purpose: the XDP program must run source rules
+// before deciding anything about fragments or L4.
+static __always_inline int parse_ipv4(void *data, void *data_end,
+                                      struct iphdr **ipp, void **l4p)
+{
+    // ---- L2: Ethernet ----
+    struct ethhdr *eth = data;
+    if ((void *)(eth + 1) > data_end)       // need 14 bytes before touching eth->*
+        return PARSE_MALFORMED;
+
+    // h_proto is big-endian on the wire. Compare against a byte-swapped
+    // constant (bpf_htons is evaluated at compile time) instead of swapping
+    // the packet field on every packet.
+    if (eth->h_proto != bpf_htons(ETH_P_IP))
+        return PARSE_NON_IPV4;
+
+    // ---- L3: IPv4 ----
+    struct iphdr *ip = (void *)(eth + 1);
+    if ((void *)(ip + 1) > data_end)        // fixed 20-byte part first...
+        return PARSE_MALFORMED;
+
+    __u32 ip_hlen = ip->ihl * 4;            // ...then the real, variable length
+    if (ip_hlen < sizeof(*ip))              // ihl < 5 is illegal
+        return PARSE_MALFORMED;
+    if ((void *)ip + ip_hlen > data_end)    // options must fit in the packet too
+        return PARSE_MALFORMED;
+
+    *ipp = ip;
+    *l4p = (void *)ip + ip_hlen;
+    return PARSE_OK;
+}
+
+// Non-first fragment: no L4 header at l4, only payload.
+static __always_inline int is_later_fragment(const struct iphdr *ip)
+{
+    return (ip->frag_off & bpf_htons(IP_FRAG_OFFSET)) != 0;
+}
+
 SEC("xdp")
 int xdp_fw(struct xdp_md *ctx)
 {
@@ -131,28 +179,14 @@ int xdp_fw(struct xdp_md *ctx)
     void *data     = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
 
-    // ---- L2: Ethernet ----
-    struct ethhdr *eth = data;
-    if ((void *)(eth + 1) > data_end)       // need 14 bytes before touching eth->*
-        goto malformed;
-
-    // h_proto is big-endian on the wire. Compare against a byte-swapped
-    // constant (bpf_htons is evaluated at compile time) instead of swapping
-    // the packet field on every packet.
-    if (eth->h_proto != bpf_htons(ETH_P_IP)) {
+    struct iphdr *ip;
+    void *l4;
+    int res = parse_ipv4(data, data_end, &ip, &l4);
+    if (res == PARSE_NON_IPV4) {
         count(STAT_NON_IPV4);
         return XDP_PASS;
     }
-
-    // ---- L3: IPv4 ----
-    struct iphdr *ip = (void *)(eth + 1);
-    if ((void *)(ip + 1) > data_end)        // fixed 20-byte part first...
-        goto malformed;
-
-    __u32 ip_hlen = ip->ihl * 4;            // ...then the real, variable length
-    if (ip_hlen < sizeof(*ip))              // ihl < 5 is illegal
-        goto malformed;
-    if ((void *)ip + ip_hlen > data_end)    // options must fit in the packet too
+    if (res != PARSE_OK)
         goto malformed;
 
     // ---- Rule check: source-address rules ----
@@ -175,12 +209,10 @@ int xdp_fw(struct xdp_md *ctx)
     // reading "ports" from it would match rules against garbage. Pass it:
     // if the first fragment (which has the real header) is dropped, the
     // receiver can't reassemble the packet anyway.
-    if (ip->frag_off & bpf_htons(IP_FRAG_OFFSET)) {
+    if (is_later_fragment(ip)) {
         count(STAT_FRAGMENT);
         return XDP_PASS;
     }
-
-    void *l4 = (void *)ip + ip_hlen;
 
     // ---- L4 ----
     switch (ip->protocol) {
@@ -228,6 +260,36 @@ malformed:
     // past port rules unchecked.
     count(STAT_MALFORMED);
     return XDP_DROP;
+}
+
+// TC egress: sees the packets this host SENDS on the interface, which XDP
+// (ingress only) never does. Observe only: records them in the same
+// conntrack map, so connections we open get an entry and replies to inbound
+// connections are counted. Never drops.
+SEC("tc")
+int tc_egress(struct __sk_buff *skb)
+{
+    // Same direct packet access idiom as XDP. For locally generated TCP
+    // packets the headers are in the skb's linear area; if they weren't,
+    // the bounds checks below would fail and we'd just skip the packet
+    // (bpf_skb_pull_data() could linearise it if that ever matters).
+    void *data     = (void *)(long)skb->data;
+    void *data_end = (void *)(long)skb->data_end;
+
+    struct iphdr *ip;
+    void *l4;
+    if (parse_ipv4(data, data_end, &ip, &l4) != PARSE_OK)
+        return TC_ACT_OK;
+    if (is_later_fragment(ip) || ip->protocol != IPPROTO_TCP)
+        return TC_ACT_OK;
+
+    struct tcphdr *tcp = l4;
+    if ((void *)(tcp + 1) > data_end)
+        return TC_ACT_OK;
+
+    ct_track(IPPROTO_TCP, ip->saddr, tcp->source, ip->daddr, tcp->dest,
+             tcp->syn && !tcp->ack);
+    return TC_ACT_OK;   // continue normally
 }
 
 char LICENSE[] SEC("license") = "GPL";

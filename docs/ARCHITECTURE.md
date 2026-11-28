@@ -1,15 +1,16 @@
 # Architecture
 
-_Current as of milestone 5, step 1 (UDP port rules pending)._
+_Current as of milestone 5, step 2 (UDP port rules pending)._
 
 ## Components
 
 | Component | Where it runs | What it does |
 |---|---|---|
-| `xdp_fw.c` → `xdp_fw.o` | Kernel, XDP hook on `veth0` (generic mode) | Parses each received packet, applies rules, returns a verdict, updates counters |
+| `xdp_fw.c` → `xdp_fw.o`: `xdp_fw` | Kernel, XDP hook on `veth0` ingress (generic mode) | Parses each received packet, applies rules, returns a verdict, records connections, updates counters |
+| `xdp_fw.c` → `xdp_fw.o`: `tc_egress` | Kernel, TC `clsact` egress on `veth0` | Observes packets the host sends; records them in `conntrack`; never drops |
 | BPF maps (`stats`, `src_rules`, `port_rules`, `conntrack`) | Kernel memory | Shared state between the program and user space |
 | `fw_common.h` | Both | Shared map key/value layouts, actions, stat indices |
-| `fw` (`fw.c` + generated `xdp_fw.skel.h`) | User space (root) | Loads/attaches the program (BPF object embedded), pins maps; stats, rule add/list, conntrack listing |
+| `fw` (`fw.c` + generated `xdp_fw.skel.h`) | User space (root) | Loads/attaches both programs (BPF object embedded), pins maps; stats, rule add/list, conntrack listing |
 | `/sys/fs/bpf/xdp_fw/` | bpffs | Pinned maps: how separate `fw` invocations find the same maps |
 | `bpftool` | User space | Still used for rule edits until `fw add/del` exist; debugging |
 | `setup_net.sh` | User space (root) | Creates the test network |
@@ -29,9 +30,11 @@ flowchart LR
     L["fw load veth0"] -- "open/load (verifier)" --> K[(kernel: xdp_fw prog + maps)]
     L -- pin --> P["/sys/fs/bpf/xdp_fw/{stats,src_rules,port_rules,conntrack}"]
     L -- "bpf_xdp_attach (netlink)" --> V[veth0 XDP hook]
+    L -- "bpf_tc_attach (clsact egress)" --> TE[veth0 TC egress]
     S["fw stats"] -- bpf_obj_get --> P
     P -. refers to .-> K
     U["fw unload veth0"] -- detach + unlink pins --> V
+    U -- detach our filter --> TE
 ```
 
 ## Test topology
@@ -71,6 +74,18 @@ flowchart TD
     F -- other --> O[stats.other_l4++<br/>XDP_PASS]
 ```
 
+## Egress path (packets the host sends)
+
+```mermaid
+flowchart TD
+    S[Host sends packet on veth0] --> TC[TC egress: tc_egress]
+    TC --> Q{IPv4, not a later fragment,<br/>TCP header in bounds?}
+    Q -- no --> OK[TC_ACT_OK]
+    Q -- yes --> R[ct_track: update entry,<br/>or create on SYN w/o ACK] --> OK
+```
+Both programs share the same `conntrack` map (same BPF object), so a
+connection the host opens on egress is recognised when replies arrive at XDP.
+
 ## Maps
 
 | Map | Type | Key | Value | Written by | Read by |
@@ -78,7 +93,7 @@ flowchart TD
 | `stats` | `ARRAY`, 8 entries | `__u32` index (`enum stat_idx`) | `__u64` counter | XDP program (atomic add) | user space |
 | `src_rules` | `LPM_TRIE`, ≤1024 entries, `BPF_F_NO_PREALLOC` | `{__u32 prefixlen (host order); __u32 addr (network order)}` | `__u32` action: 0 PASS, 1 DROP | user space | XDP program |
 | `port_rules` | `HASH`, ≤1024 entries | `{__u8 proto; __u8 pad=0; __u16 dport (network order)}` | `__u32` action | user space | XDP program |
-| `conntrack` | `LRU_HASH`, 65,536 entries | `ct_key` (16 B): normalised `{addr_lo, addr_hi, port_lo, port_hi, proto, pad[3]}`, network order | `ct_entry` (40 B): created/last-seen ns, packets per direction, `orig_is_lo` | XDP program | user space (`fw ct`) |
+| `conntrack` | `LRU_HASH`, 65,536 entries | `ct_key` (16 B): normalised `{addr_lo, addr_hi, port_lo, port_hi, proto, pad[3]}`, network order | `ct_entry` (40 B): created/last-seen ns, packets per direction, `orig_is_lo` | XDP + TC programs | user space (`fw ct`) |
 
 `stats` indices: 0 non-IPv4, 1 TCP, 2 UDP, 3 ICMP, 4 other L4, 5 malformed,
 6 dropped, 7 non-first fragment, 8 conntrack entries created.
@@ -92,9 +107,10 @@ flowchart TD
 - Malformed packets are dropped. Non-first IP fragments are passed without
   L4 inspection.
 - TCP packets that pass the rules are recorded in `conntrack` (observe only:
-  no packet is dropped based on connection state yet). Only ingress is seen.
+  no packet is dropped based on connection state yet). Ingress via XDP,
+  egress via TC.
 
 ## Not yet built
 
-`fw del` (M4 exercise), TC egress / TCP state machine / enforcement / timeouts (M5), SYN-flood/rate limiting (M6),
+`fw del` (M4 exercise), TCP state machine / enforcement / timeouts (M5), SYN-flood/rate limiting (M6),
 dashboard (M7), attack demo (M8), benchmarks (M9).
