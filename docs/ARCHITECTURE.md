@@ -1,6 +1,6 @@
 # Architecture
 
-_Current as of milestone 5, step 3 (UDP port rules pending)._
+_Current as of milestone 5, step 4 (implemented, not yet tested). UDP parsing and `fw del` are open exercises._
 
 ## Components
 
@@ -68,7 +68,9 @@ flowchart TD
     G -- no --> M
     G -- yes --> T[stats.tcp++] --> P{port_rules&#91;TCP, dport&#93;<br/>== DROP?}
     P -- yes --> X
-    P -- no --> CT[ct_track: update entry,<br/>or create on SYN w/o ACK] --> TP[XDP_PASS]
+    P -- no --> CT{ct_track: live entry,<br/>or new SYN?}
+    CT -- yes --> TP[update/create entry<br/>XDP_PASS]
+    CT -- no --> CI[stats.ct_invalid++<br/>XDP_DROP]
     F -- UDP --> U[TODO: parse UDP<br/>+ port rules<br/>XDP_PASS]
     F -- ICMP --> I[stats.icmp++<br/>XDP_PASS]
     F -- other --> O[stats.other_l4++<br/>XDP_PASS]
@@ -96,7 +98,8 @@ connection the host opens on egress is recognised when replies arrive at XDP.
 | `conntrack` | `LRU_HASH`, 65,536 entries | `ct_key` (16 B): normalised `{addr_lo, addr_hi, port_lo, port_hi, proto, pad[3]}`, network order | `ct_entry` (40 B): created/last-seen ns, packets per direction, packed `state` (TCP state + FIN bits, CAS-updated), `orig_is_lo` | XDP + TC programs | user space (`fw ct`) |
 
 `stats` indices: 0 non-IPv4, 1 TCP, 2 UDP, 3 ICMP, 4 other L4, 5 malformed,
-6 dropped, 7 non-first fragment, 8 conntrack entries created.
+6 dropped, 7 non-first fragment, 8 conntrack entries created,
+9 TCP with no connection (dropped), 10 entries expired.
 
 ## Rule semantics
 
@@ -106,12 +109,17 @@ connection the host opens on egress is recognised when replies arrive at XDP.
   table drops; a source PASS is only an exception to a source DROP.
 - Malformed packets are dropped. Non-first IP fragments are passed without
   L4 inspection.
-- TCP packets that pass the rules are recorded in `conntrack` (observe only:
-  no packet is dropped based on connection state yet). Ingress via XDP,
-  egress via TC. Each entry follows a flags-only TCP state machine:
+- TCP packets that pass the rules are recorded in `conntrack`. Ingress via
+  XDP, egress via TC. Each entry follows a flags-only TCP state machine:
   SYN_SENT → SYN_RECV → ESTABLISHED → FIN_WAIT → CLOSED (RST → CLOSED).
+- **Stateful policy (inbound TCP):** pass if the packet belongs to a live
+  connection or is a SYN without ACK; otherwise drop (`ct_invalid`). Strict
+  pickup: connections older than the current table are not adopted.
+- **Timeouts:** idle limit per state (half-open 30 s, established 1 h,
+  FIN_WAIT 60 s, CLOSED 10 s), enforced lazily on lookup; LRU bounds memory.
+- Egress (TC) only observes; it never drops.
 
 ## Not yet built
 
-`fw del` (M4 exercise), enforcement / timeouts (M5), SYN-flood/rate limiting (M6),
+UDP parsing (M2 exercise), `fw del` (M4 exercise), SYN-flood/rate limiting (M6),
 dashboard (M7), attack demo (M8), benchmarks (M9).

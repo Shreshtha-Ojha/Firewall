@@ -16,6 +16,8 @@ enum stat_idx {
     STAT_DROPPED,       // dropped by a rule
     STAT_FRAGMENT,      // non-first IP fragment (no L4 header to inspect)
     STAT_CT_NEW,        // conntrack entries created
+    STAT_CT_INVALID,    // TCP packet with no connection and not a new SYN (dropped)
+    STAT_CT_EXPIRED,    // entries found idle past their timeout (deleted lazily)
     STAT_MAX,
 };
 
@@ -93,6 +95,25 @@ struct ct_entry {
 };
 
 #define CT_MAX_ENTRIES 65536
+
+// Idle timeouts per state, in seconds. One function compiled by both the
+// BPF program (which enforces them) and fw (which shows the TTL), so the two
+// can never disagree.
+#define CT_TIMEOUT_HALF_OPEN_S   30     // SYN_SENT, SYN_RECV
+#define CT_TIMEOUT_ESTABLISHED_S 3600
+#define CT_TIMEOUT_FIN_WAIT_S    60
+#define CT_TIMEOUT_CLOSED_S      10
+
+static inline __attribute__((always_inline)) __u64 ct_timeout_s(__u32 packed_state)
+{
+    switch (packed_state & CT_STATE_MASK) {
+    case CT_SYN_SENT:
+    case CT_SYN_RECV:    return CT_TIMEOUT_HALF_OPEN_S;
+    case CT_ESTABLISHED: return CT_TIMEOUT_ESTABLISHED_S;
+    case CT_FIN_WAIT:    return CT_TIMEOUT_FIN_WAIT_S;
+    default:             return CT_TIMEOUT_CLOSED_S;
+    }
+}
 
 // Fail the build (kernel AND user side) if a compiler ever inserts hidden
 // padding into a map key/value: both sides must agree byte for byte.

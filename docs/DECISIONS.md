@@ -35,3 +35,6 @@
 | 2026-11-28 | Flags-only TCP state machine, 6 states, no sequence/window validation | Simple and sufficient for policy/SYN-flood work; spoofed RST is a known limitation |
 | 2026-11-28 | Conntrack state updated with 32-bit CAS on a packed state word (BPF ISA v3) | XDP and TC update concurrently; lock-free and works on LRU maps |
 | 2026-11-28 | Makefile is a prerequisite of build outputs | Flag changes must trigger a rebuild |
+| 2026-11-28 | Inbound TCP must match a live connection or be a new SYN, else dropped | The stateful policy; blocks ACK scans and unsolicited packets |
+| 2026-11-28 | Strict pickup (no adoption of mid-stream connections) | Loose pickup lets any ACK create state; cost: reload breaks open connections |
+| 2026-11-28 | Per-state idle timeouts (30 s / 1 h / 60 s / 10 s), lazy expiry, shared `ct_timeout_s()` | Short half-open lifetime for floods; LRU bounds memory so no GC; kernel and CLI agree |

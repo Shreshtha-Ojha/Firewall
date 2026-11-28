@@ -2,6 +2,9 @@
 
 Alphabetical. Plain-English definitions of every term used in this project.
 
+**ACK scan** — Probing with bare TCP ACK packets to learn which ports a
+firewall filters; a stateful firewall drops them as belonging to no connection.
+
 **ARP (Address Resolution Protocol)** — How a host finds the MAC (hardware)
 address for an IPv4 address on the local network. Must never be blocked by
 accident, or IPv4 stops working.
@@ -118,6 +121,9 @@ object, create it in the kernel (verifier runs), connect it to a hook.
 **Lock-free** — Concurrency technique where threads never block on a lock;
 conflicts are detected (e.g. by CAS failing) and retried.
 
+**Lazy expiry** — Removing a timed-out entry only when something next looks
+it up, instead of scanning for dead entries.
+
 **Map (BPF map)** — Kernel-managed key/value storage shared between BPF
 programs and user space.
 
@@ -177,6 +183,9 @@ network stack. Allocating it is a major per-packet cost that native XDP avoids.
 
 **Non-linear skb** — An `sk_buff` whose data is split between the linear
 buffer and extra pages; BPF direct access only covers the linear part.
+
+**Strict / loose pickup** — Whether conntrack adopts connections it first sees
+mid-stream (loose) or only ones it saw start with a SYN (strict).
 
 **Stateless / stateful firewall** — Stateless judges each packet alone;
 stateful also uses remembered connection state.

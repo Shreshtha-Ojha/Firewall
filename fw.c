@@ -51,6 +51,8 @@ static const char *const stat_names[STAT_MAX] = {
     [STAT_DROPPED]   = "dropped",
     [STAT_FRAGMENT]  = "fragment",
     [STAT_CT_NEW]    = "ct_new",
+    [STAT_CT_INVALID]= "ct_invalid",
+    [STAT_CT_EXPIRED]= "ct_expired",
 };
 
 static void pin_path(char *buf, size_t n, const char *map)
@@ -537,8 +539,9 @@ static int cmd_conntrack(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     __u64 now = (__u64)ts.tv_sec * 1000000000ull + ts.tv_nsec;
 
-    printf("%-5s %-21s    %-21s %-11s %7s %7s %7s %7s\n",
-           "proto", "initiator", "responder", "state", "pkts>", "pkts<", "age_s", "idle_s");
+    printf("%-5s %-21s    %-21s %-11s %7s %7s %7s %7s %7s\n",
+           "proto", "initiator", "responder", "state", "pkts>", "pkts<",
+           "age_s", "idle_s", "ttl_s");
     struct ct_key cur, next;
     void *prev = NULL;
     int n = 0;
@@ -550,11 +553,17 @@ static int cmd_conntrack(void)
             fmt_endpoint(hi, sizeof(hi), next.addr_hi, next.port_hi);
             const char *ini = e.orig_is_lo ? lo : hi;
             const char *rsp = e.orig_is_lo ? hi : lo;
-            printf("%-5s %-21s -> %-21s %-11s %7llu %7llu %7.1f %7.1f\n",
+            // Same timeout function the kernel enforces. Negative TTL =
+            // expired but not yet noticed (removed lazily on next packet,
+            // or evicted by the LRU).
+            double idle = now > e.last_seen_ns ? (now - e.last_seen_ns) / 1e9 : 0;
+            double ttl  = (double)ct_timeout_s(e.state) - idle;
+            printf("%-5s %-21s -> %-21s %-11s %7llu %7llu %7.1f %7.1f %7.1f%s\n",
                    proto_name(next.proto), ini, rsp, ct_state_name(e.state),
                    (unsigned long long)e.pkts_orig,
                    (unsigned long long)e.pkts_reply,
-                   (now - e.created_ns) / 1e9, (now - e.last_seen_ns) / 1e9);
+                   (now - e.created_ns) / 1e9, idle, ttl,
+                   ttl < 0 ? " (expired)" : "");
             n++;
         }
         cur = next;

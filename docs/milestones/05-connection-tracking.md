@@ -7,7 +7,9 @@
   done, tested on veth0.
 - Step 3 — TCP state machine (flags-based), updated lock-free with
   compare-and-swap: done, tested on veth0.
-- Step 4 — enforcement (drop packets of unknown connections) + timeouts.
+- Step 4 — enforcement (drop TCP of unknown connections) + per-state idle
+  timeouts with lazy expiry: **implemented and compiles; NOT yet tested**
+  (test plan below — first thing next session).
 
 ## Goal
 
@@ -155,6 +157,51 @@ BPF's CAS only works on 32- and 64-bit words, so the state **and** the two
 CAS needs **BPF ISA v3** (`clang -mcpu=v3`, kernel ≥ 5.12). The default ISA
 (v1) only has atomic add; compiling `__sync_val_compare_and_swap` for v1 fails.
 
+### Step 4: stateful enforcement
+Policy for inbound TCP on XDP, applied **after** source and port rules:
+
+| Packet | Live conntrack entry? | Verdict |
+|---|---|---|
+| any | yes | pass, update state |
+| SYN without ACK | no | pass, create entry (new connection) |
+| anything else | no | **drop**, `ct_invalid++` |
+
+This is what makes the firewall stateful: stray ACKs (ACK scans map firewall
+rules), unsolicited SYN-ACKs, and RST/FIN for connections that never existed
+are dropped. Packets of known connections are allowed in **any** state —
+including CLOSED, so the final ACK after both FINs, or a retransmitted FIN,
+still gets through; the short CLOSED timeout then cleans the entry up.
+
+**Strict pickup.** A connection that existed before the firewall was loaded
+has no entry, so its next non-SYN packet is dropped. Linux offers a "loose"
+mode (`nf_conntrack_tcp_loose`) that adopts mid-stream connections; we don't,
+because "any ACK creates a connection" is exactly what an ACK scan exploits.
+Consequence: `fw unload` + `fw load` (fresh, empty table) breaks existing TCP
+connections through the interface.
+
+The egress (TC) program still never drops; it ignores the verdict.
+
+### Step 4: timeouts and lazy expiry
+An entry is dead once idle longer than its state's timeout:
+
+| State | Timeout | Reasoning |
+|---|---|---|
+| SYN_SENT, SYN_RECV | 30 s | Half-open — what SYN floods create; keep short |
+| ESTABLISHED | 3600 s | Idle-but-alive connections (Linux: 5 days) |
+| FIN_WAIT | 60 s | Closing handshake in progress |
+| CLOSED | 10 s | Absorb last ACK / retransmits, then forget |
+
+**Lazy expiry**: there is no garbage collector. When a packet's lookup finds
+an expired entry, it deletes it (`ct_expired++`) and the packet is treated as
+having no connection (so a new SYN recreates it; anything else is dropped).
+Memory is already bounded by the LRU, so dead entries that nobody touches cost
+nothing until evicted. A user-space GC sweeping the table would add a moving
+part with no benefit here.
+
+The timeouts are a single function, `ct_timeout_s()`, in `fw_common.h`,
+compiled into both the BPF program (enforcement) and `fw` (the `ttl_s` column),
+so the two can't disagree.
+
 ## Files changed
 
 | File | Change | Why |
@@ -168,6 +215,9 @@ CAS needs **BPF ISA v3** (`clang -mcpu=v3`, kernel ≥ 5.12). The default ISA
 | `xdp_fw.c` (step 3) | `tcp_flags_of()`, `ct_next_state()`, CAS retry loop in `ct_track()`; entries start in `SYN_SENT` | State machine |
 | `Makefile` (step 3) | `-mcpu=v3`; `Makefile` added as a prerequisite | CAS instruction; flag changes force a rebuild |
 | `fw.c` (step 3) | `state` column in `fw ct` | Show state |
+| `fw_common.h` (step 4) | `STAT_CT_INVALID`, `STAT_CT_EXPIRED`; `CT_TIMEOUT_*`; shared `ct_timeout_s()` | Enforcement counters, one timeout table |
+| `xdp_fw.c` (step 4) | `ct_track()` returns tracked/untracked; lazy expiry with wrap-around guard; XDP drops untracked TCP | Stateful policy |
+| `fw.c` (step 4) | `ct_invalid` / `ct_expired` stat names; `ttl_s` column and `(expired)` marker in `fw ct` | Visibility |
 
 ## Code walkthrough
 
@@ -298,6 +348,40 @@ for (int i = 0; i < 3; i++) {
   cmpxchg takes the expected value in, and returns the old value in, `r0`.
   `0x20` = offset 32 of `state` in `ct_entry`.
 
+### Step 4: enforcement and expiry code
+
+```c
+__u64 last = e->last_seen_ns;
+__u32 st   = *(volatile __u32 *)&e->state;
+if (now > last && now - last > ct_timeout_s(st) * 1000000000ULL) {
+    bpf_map_delete_elem(&conntrack, &key);
+    count(STAT_CT_EXPIRED);
+    goto unknown;
+}
+```
+The `now > last` guard is subtle: another CPU may have just stored a
+`last_seen_ns` slightly **later** than the `now` this CPU read. Unsigned
+`now - last` would then wrap to ~1.8×10¹⁹ and wrongly expire a live
+connection. After the delete, `e` is never dereferenced again.
+
+```c
+if (!ct_track(IPPROTO_TCP, ip->saddr, tcp->source, ip->daddr, tcp->dest,
+              tcp_flags_of(tcp))) {
+    count(STAT_CT_INVALID);
+    return XDP_DROP;
+}
+```
+`ct_track` returns 1 if the packet belongs to a tracked connection (including
+one it just created, or one another CPU created a moment earlier — the
+`BPF_NOEXIST` race), 0 otherwise.
+
+```c
+static inline __attribute__((always_inline)) __u64 ct_timeout_s(__u32 packed_state)
+```
+Defined in the shared header. `always_inline` (rather than the BPF-only
+`__always_inline` macro) because the header is compiled by both clang-for-BPF
+and the host compiler.
+
 ## Code walkthrough (continued)
 
 `fw conntrack` walks the LRU map with `bpf_map_get_next_key` (same as
@@ -325,6 +409,12 @@ for (int i = 0; i < 3; i++) {
 | CAS on a packed 32-bit state | `bpf_spin_lock` | Works on LRU maps, lock-free, cheap when state doesn't change |
 | Pure `ct_next_state()` | Update fields in place | Safe to recompute on CAS retry |
 | 3 unrolled CAS attempts | Unbounded retry loop | Verifier-friendly; contention is per-connection and tiny |
+| Drop TCP with no connection unless it's a new SYN | Pass it (observe only) | The point of a stateful firewall; blocks ACK scans and unsolicited packets |
+| Strict pickup | Loose pickup (adopt mid-stream connections) | Loose pickup lets any ACK create state — the hole ACK scans use. Cost: reload breaks existing connections |
+| Allow packets of known connections in any state, incl. CLOSED | Drop after CLOSED | Final ACK / retransmitted FIN must get through; short CLOSED timeout cleans up |
+| Per-state timeouts, half-open 30 s | One timeout for all | Half-open entries are what floods create; established ones need to live long |
+| Lazy expiry on lookup | User-space or timer-based GC | LRU already bounds memory; no extra component |
+| `ct_timeout_s()` shared in `fw_common.h` | Separate copies | Kernel enforcement and CLI display can't drift |
 
 ## Problems hit
 
@@ -361,7 +451,9 @@ for (int i = 0; i < 3; i++) {
 - ~~XDP sees only ingress~~ — fixed in step 2 by the TC egress program.
 - ~~No TCP state~~ — step 3. TCP state is flags-only (no sequence-number /
   window validation).
-- Entries never expire except by LRU eviction → step 4.
+- ~~Entries never expire~~ — step 4 (lazy, per-state timeouts).
+- Strict pickup: reloading the firewall breaks connections already open.
+- Timeouts are compile-time constants (not configurable at runtime yet).
 - UDP isn't tracked (UDP parsing is still the milestone 2 exercise).
 
 ## How to test it
@@ -436,6 +528,38 @@ compatibility, not what the bytes mean. `ct_entry` kept its 40-byte size but
 gained a `state` field, so reusing old pins would silently mix layouts —
 always `fw unload` after changing a shared struct.
 
+### Step 4: enforcement and timeouts (NOT yet run)
+
+Needs `hping3` to craft packets (also used in milestone 8):
+```bash
+sudo apt install hping3
+make
+sudo ./fw unload veth0 && sudo ./fw load veth0     # stats grew 2 slots -> fresh maps
+
+# 1. normal connections still work (inbound and outbound)
+nc -l 9000 &
+sudo ip netns exec test sh -c 'echo hi | nc -w2 10.0.0.1 9000'    # "hi" arrives
+sudo ip netns exec test nc -l 9001 &
+echo hi | nc -w2 10.0.0.2 9001                                    # "hi" arrives
+
+# 2. stray ACKs (an ACK scan) are dropped
+sudo ip netns exec test hping3 -A -c 3 -p 9000 10.0.0.1
+sudo ./fw stats              # expected: ct_invalid +3; hping3 gets no replies
+
+# 3. a bare SYN is allowed and creates a half-open entry
+sudo ip netns exec test hping3 -S -c 1 -p 9002 10.0.0.1
+sudo ./fw ct                 # expected: entry for :9002 (host's RST -> CLOSED, ttl ~10 s)
+
+# 4. timeouts: wait > 10 s and list again
+sleep 12; sudo ./fw ct       # expected: the :9002 entry shows "(expired)", negative ttl
+
+# 5. strict pickup: a reload breaks an open connection
+nc -l 9003 &
+sudo ip netns exec test sh -c '(sleep 5; echo late) | nc 10.0.0.1 9003' &
+sleep 1; sudo ./fw unload veth0; sudo ./fw load veth0
+sleep 6; sudo ./fw stats     # expected: "late" never printed; ct_invalid increased
+```
+
 ## Viva / interview questions
 
 1. **What does connection tracking add over stateless rules?** Policy based on
@@ -504,3 +628,22 @@ always `fw unload` after changing a shared struct.
 20. **What can an attacker do against a flags-only state machine?** Spoof an
     RST/FIN with the right 4-tuple to mark a connection CLOSED; sequence-number
     validation would stop blind attempts.
+
+21. **What exactly does the stateful policy drop?** Inbound TCP that matches
+    no live connection and isn't a SYN-without-ACK: stray ACKs, unsolicited
+    SYN-ACKs, RST/FIN for unknown connections.
+
+22. **Strict vs loose pickup?** Strict drops mid-stream packets of connections
+    not in the table; loose adopts them. Loose survives firewall reloads but
+    lets an ACK scan create state.
+
+23. **Why is the half-open timeout short?** SYN floods create half-open entries;
+    expiring them quickly frees table space for real connections.
+
+24. **What is lazy expiry and why is it enough here?** Expired entries are
+    removed when a packet next touches them; the LRU bounds memory, so no GC is
+    needed.
+
+25. **Why the `now > last` check before computing idle time?** Another CPU may
+    have stored a later timestamp; unsigned subtraction would wrap and expire a
+    live connection.

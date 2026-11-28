@@ -5,7 +5,8 @@
 //  - Milestone 4: shared definitions moved to fw_common.h.
 //  - Milestone 5: connection tracking (step 1: record TCP flows, observe only;
 //      step 2: TC egress program records our outgoing packets too;
-//      step 3: TCP state machine, updated lock-free with compare-and-swap).
+//      step 3: TCP state machine, updated lock-free with compare-and-swap;
+//      step 4: enforcement (drop TCP of unknown connections) + idle timeouts).
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/ip.h>
@@ -114,11 +115,15 @@ static __always_inline __u32 ct_next_state(__u32 cur, int dir_orig, __u8 f)
 }
 
 // Record a packet in the connection table. Addresses/ports in network order.
-// Existing flow: update last-seen time, per-direction packet counter, and
-// TCP state. Unknown flow: create an entry only if this packet opens a
-// connection (SYN without ACK), so stray packets can't fill the table.
-static __always_inline void ct_track(__u8 proto, __u32 saddr, __u16 sport,
-                                     __u32 daddr, __u16 dport, __u8 flags)
+// Existing, live flow: update last-seen time, per-direction packet counter,
+// and TCP state. Expired flow: delete it and treat the packet as unknown.
+// Unknown flow: create an entry only if this packet opens a connection
+// (SYN without ACK), so stray packets can't fill the table.
+//
+// Returns 1 if the packet belongs to a tracked connection (existing or just
+// created), 0 if it belongs to none -- the caller decides what that means.
+static __always_inline int ct_track(__u8 proto, __u32 saddr, __u16 sport,
+                                    __u32 daddr, __u16 dport, __u8 flags)
 {
     // Normalise: smaller (addr, port) endpoint goes in the "lo" slot. Any
     // consistent total order works, so we compare the raw network-order
@@ -138,6 +143,18 @@ static __always_inline void ct_track(__u8 proto, __u32 saddr, __u16 sport,
     __u64 now = bpf_ktime_get_ns();
     struct ct_entry *e = bpf_map_lookup_elem(&conntrack, &key);
     if (e) {
+        // Lazy expiry: no GC walks the table; whoever touches a dead entry
+        // removes it. `now > last` guards against another CPU having stored
+        // a slightly LATER timestamp than our `now`: unsigned now - last
+        // would wrap to a huge value and wrongly expire a live connection.
+        __u64 last = e->last_seen_ns;
+        __u32 st   = *(volatile __u32 *)&e->state;
+        if (now > last && now - last > ct_timeout_s(st) * 1000000000ULL) {
+            bpf_map_delete_elem(&conntrack, &key);
+            count(STAT_CT_EXPIRED);
+            goto unknown;           // e is not used after this point
+        }
+
         // Plain store: if two CPUs race, either timestamp is fine.
         e->last_seen_ns = now;
         // Same side as the initiator -> original direction.
@@ -161,12 +178,13 @@ static __always_inline void ct_track(__u8 proto, __u32 saddr, __u16 sport,
             if (__sync_val_compare_and_swap(&e->state, old, nxt) == old)
                 break;                          // we won
         }
-        return;
+        return 1;
     }
 
+unknown:
     // Only a SYN without ACK may create an entry.
     if (!(flags & CT_TCP_SYN) || (flags & CT_TCP_ACK))
-        return;
+        return 0;
 
     struct ct_entry new_e = {
         .created_ns   = now,
@@ -179,6 +197,9 @@ static __always_inline void ct_track(__u8 proto, __u32 saddr, __u16 sport,
     // (e.g. a retransmitted SYN), keep its entry rather than overwrite it.
     if (!bpf_map_update_elem(&conntrack, &key, &new_e, BPF_NOEXIST))
         count(STAT_CT_NEW);
+    // Even if the insert lost a race (another CPU created it first), the
+    // connection is now tracked.
+    return 1;
 }
 
 enum parse_result {
@@ -284,8 +305,14 @@ int xdp_fw(struct xdp_md *ctx)
             return XDP_DROP;
         }
         // Only packets that survived the rules create/update state.
-        ct_track(IPPROTO_TCP, ip->saddr, tcp->source, ip->daddr, tcp->dest,
-                 tcp_flags_of(tcp));
+        // Stateful policy: a TCP packet must belong to a known connection,
+        // or be a SYN opening a new one. Anything else (stray ACK, unsolicited
+        // SYN-ACK, RST/FIN for a connection that never existed) is dropped.
+        if (!ct_track(IPPROTO_TCP, ip->saddr, tcp->source, ip->daddr, tcp->dest,
+                      tcp_flags_of(tcp))) {
+            count(STAT_CT_INVALID);
+            return XDP_DROP;
+        }
         // Ports are big-endian too; convert only for printing.
         bpf_printk("tcp %pI4:%u -> %pI4:%u",
                    &ip->saddr, bpf_ntohs(tcp->source),
@@ -343,8 +370,9 @@ int tc_egress(struct __sk_buff *skb)
     if ((void *)(tcp + 1) > data_end)
         return TC_ACT_OK;
 
-    ct_track(IPPROTO_TCP, ip->saddr, tcp->source, ip->daddr, tcp->dest,
-             tcp_flags_of(tcp));
+    // Observe only: egress never drops, so the verdict is ignored.
+    (void)ct_track(IPPROTO_TCP, ip->saddr, tcp->source, ip->daddr, tcp->dest,
+                   tcp_flags_of(tcp));
     return TC_ACT_OK;   // continue normally
 }
 
