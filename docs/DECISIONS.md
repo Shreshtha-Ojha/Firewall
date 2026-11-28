@@ -13,3 +13,7 @@
 | 2026-11-28 | Address keys kept in network byte order | No per-packet byte swap; required bit order for LPM trie |
 | 2026-11-28 | Source rules: LPM trie replaces exact-match hash map | /32 covers exact match; one lookup, clear precedence (longest prefix wins). Trie cost ≤ 32 steps, to be benchmarked |
 | 2026-11-28 | Address rules checked before L4 parsing | Drop as early as possible to minimise per-packet cost under attack |
+| 2026-11-28 | Port rules in a separate hash map keyed (proto, pad, dport) | Exact match → O(1); full multi-field classification not needed yet |
+| 2026-11-28 | Rule tables combine by "any DROP drops"; source PASS only overrides source DROP | An exception to a subnet block shouldn't disable port rules |
+| 2026-11-28 | Malformed packets now dropped (was passed) | Passing them lets truncated packets bypass port rules |
+| 2026-11-28 | Non-first IP fragments passed without L4 inspection | Their "ports" are payload bytes; first fragment is still filtered |

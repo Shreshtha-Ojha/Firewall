@@ -1,13 +1,13 @@
 # Architecture
 
-_Current as of milestone 3, step 2._
+_Current as of milestone 3, step 3 (UDP port rules pending)._
 
 ## Components
 
 | Component | Where it runs | What it does |
 |---|---|---|
 | `xdp_fw.c` → `xdp_fw.o` | Kernel, XDP hook on `veth0` (generic mode) | Parses each received packet, applies rules, returns a verdict, updates counters |
-| BPF maps (`stats`, `src_rules`) | Kernel memory | Shared state between the program and user space |
+| BPF maps (`stats`, `src_rules`, `port_rules`) | Kernel memory | Shared state between the program and user space |
 | `bpftool` / `ip` | User space | Load/attach the program; read and write maps (a dedicated CLI replaces raw `bpftool` in milestone 4) |
 | `setup_net.sh` | User space (root) | Creates the test network |
 
@@ -28,18 +28,22 @@ namespace (10.0.0.2 → 10.0.0.1).
 ```mermaid
 flowchart TD
     A[Packet arrives on veth0] --> B{Ethernet header<br/>in bounds?}
-    B -- no --> M[stats.malformed++<br/>XDP_PASS]
+    B -- no --> M[stats.malformed++<br/>XDP_DROP]
     B -- yes --> C{EtherType == IPv4?}
     C -- no --> N[stats.non_ipv4++<br/>XDP_PASS]
     C -- yes --> D{IPv4 header in bounds<br/>and IHL valid?}
     D -- no --> M
     D -- yes --> E[LPM lookup:<br/>src_rules&#91;saddr/32&#93;]
     E -- DROP --> X[stats.dropped++<br/>XDP_DROP]
-    E -- no match / PASS --> F{protocol}
+    E -- no match / PASS --> FR{non-first<br/>fragment?}
+    FR -- yes --> FP[stats.fragment++<br/>XDP_PASS]
+    FR -- no --> F{protocol}
     F -- TCP --> G{TCP header<br/>in bounds?}
     G -- no --> M
-    G -- yes --> T[stats.tcp++<br/>XDP_PASS]
-    F -- UDP --> U[TODO: parse UDP<br/>XDP_PASS]
+    G -- yes --> T[stats.tcp++] --> P{port_rules&#91;TCP, dport&#93;<br/>== DROP?}
+    P -- yes --> X
+    P -- no --> TP[XDP_PASS]
+    F -- UDP --> U[TODO: parse UDP<br/>+ port rules<br/>XDP_PASS]
     F -- ICMP --> I[stats.icmp++<br/>XDP_PASS]
     F -- other --> O[stats.other_l4++<br/>XDP_PASS]
 ```
@@ -48,17 +52,21 @@ flowchart TD
 
 | Map | Type | Key | Value | Written by | Read by |
 |---|---|---|---|---|---|
-| `stats` | `ARRAY`, 7 entries | `__u32` index (`enum stat_idx`) | `__u64` counter | XDP program (atomic add) | user space |
+| `stats` | `ARRAY`, 8 entries | `__u32` index (`enum stat_idx`) | `__u64` counter | XDP program (atomic add) | user space |
 | `src_rules` | `LPM_TRIE`, ≤1024 entries, `BPF_F_NO_PREALLOC` | `{__u32 prefixlen (host order); __u32 addr (network order)}` | `__u32` action: 0 PASS, 1 DROP | user space | XDP program |
+| `port_rules` | `HASH`, ≤1024 entries | `{__u8 proto; __u8 pad=0; __u16 dport (network order)}` | `__u32` action | user space | XDP program |
 
 `stats` indices: 0 non-IPv4, 1 TCP, 2 UDP, 3 ICMP, 4 other L4, 5 malformed,
-6 dropped.
+6 dropped, 7 non-first fragment.
 
 ## Rule semantics
 
 - Default **allow**: a packet with no matching rule is passed.
 - Source-address rules are CIDR prefixes; the **longest matching prefix** wins.
-- Malformed packets are currently passed (to be revisited).
+- Then protocol + destination-port rules (exact match). A DROP from either
+  table drops; a source PASS is only an exception to a source DROP.
+- Malformed packets are dropped. Non-first IP fragments are passed without
+  L4 inspection.
 
 ## Not yet built
 

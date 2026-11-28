@@ -1,6 +1,7 @@
 // XDP firewall.
 //  - Milestone 2: verifier-safe parsing Ethernet -> IPv4 -> TCP/UDP.
-//  - Milestone 3: stateless rules from BPF maps (step 2: CIDR source rules via LPM trie).
+//  - Milestone 3: stateless rules from BPF maps:
+//      CIDR source rules (LPM trie) + protocol/destination-port rules (hash).
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/ip.h>
@@ -18,8 +19,13 @@ enum stat_idx {
     STAT_OTHER_L4,
     STAT_MALFORMED,     // truncated / bogus headers
     STAT_DROPPED,       // dropped by a rule
+    STAT_FRAGMENT,      // non-first IP fragment (no L4 header to inspect)
     STAT_MAX,
 };
+
+// Fragment-offset bits of iphdr->frag_off (host order; the kernel's own
+// IP_OFFSET lives in a non-uapi header, so we define it here).
+#define IP_FRAG_OFFSET 0x1FFF
 
 enum action {
     ACT_PASS = 0,
@@ -52,11 +58,39 @@ struct {
     __uint(map_flags, BPF_F_NO_PREALLOC);   // required for LPM tries
 } src_rules SEC(".maps");
 
+// Protocol + destination-port rule key, e.g. {IPPROTO_TCP, 22} -> DROP.
+// `pad` is explicit so there are no hidden padding bytes: the map hashes
+// every key byte, and the verifier rejects uninitialised stack bytes.
+struct port_key {
+    __u8  proto;    // IPPROTO_TCP / IPPROTO_UDP
+    __u8  pad;      // always 0
+    __u16 dport;    // NETWORK byte order, as in the packet
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 1024);
+    __type(key, struct port_key);
+    __type(value, __u32);                   // enum action
+} port_rules SEC(".maps");
+
 static __always_inline void count(__u32 idx)
 {
     __u64 *v = bpf_map_lookup_elem(&stats, &idx);
     if (v)
         __sync_fetch_and_add(v, 1);
+}
+
+// Returns 1 if a port rule says DROP. dport is in network byte order.
+static __always_inline int port_rule_drops(__u8 proto, __u16 dport)
+{
+    struct port_key key = {
+        .proto = proto,
+        .pad   = 0,
+        .dport = dport,
+    };
+    __u32 *act = bpf_map_lookup_elem(&port_rules, &key);
+    return act && *act == ACT_DROP;
 }
 
 SEC("xdp")
@@ -106,6 +140,16 @@ int xdp_fw(struct xdp_md *ctx)
         return XDP_DROP;
     }
 
+    // ---- Fragments ----
+    // A non-first fragment carries payload where the L4 header would be;
+    // reading "ports" from it would match rules against garbage. Pass it:
+    // if the first fragment (which has the real header) is dropped, the
+    // receiver can't reassemble the packet anyway.
+    if (ip->frag_off & bpf_htons(IP_FRAG_OFFSET)) {
+        count(STAT_FRAGMENT);
+        return XDP_PASS;
+    }
+
     void *l4 = (void *)ip + ip_hlen;
 
     // ---- L4 ----
@@ -117,6 +161,10 @@ int xdp_fw(struct xdp_md *ctx)
         if ((void *)(tcp + 1) > data_end)
             goto malformed;
         count(STAT_TCP);
+        if (port_rule_drops(IPPROTO_TCP, tcp->dest)) {
+            count(STAT_DROPPED);
+            return XDP_DROP;
+        }
         // Ports are big-endian too; convert only for printing.
         bpf_printk("tcp %pI4:%u -> %pI4:%u",
                    &ip->saddr, bpf_ntohs(tcp->source),
@@ -128,6 +176,7 @@ int xdp_fw(struct xdp_md *ctx)
         //  - lay a struct udphdr over l4
         //  - bounds-check it before reading any field
         //  - count(STAT_UDP), and bpf_printk the ports like the TCP case
+        //  - apply port rules exactly like the TCP case, with IPPROTO_UDP
         // Note: struct udphdr's port fields are also named source / dest.
         break;
     }
@@ -141,8 +190,11 @@ int xdp_fw(struct xdp_md *ctx)
     return XDP_PASS;
 
 malformed:
+    // Drop: no legitimate packet is shorter than its own headers, and passing
+    // e.g. a "TCP" packet too short to hold a TCP header would let it slip
+    // past port rules unchecked.
     count(STAT_MALFORMED);
-    return XDP_PASS;   // in milestone 3 we'll likely make this XDP_DROP
+    return XDP_DROP;
 }
 
 char LICENSE[] SEC("license") = "GPL";

@@ -3,7 +3,9 @@
 **Status:** in progress.
 - Step 1 — exact source-IP blocklist (hash map): done, later replaced by step 2.
 - Step 2 — CIDR source rules (LPM trie): done, tested.
-- Step 3 — protocol/port rules: next (needs UDP parsing from milestone 2).
+- Step 3 — protocol + destination-port rules (hash map), malformed → DROP,
+  non-first fragments skip L4: implemented for TCP; UDP pending the
+  milestone 2 exercise.
 
 ## Goal
 
@@ -47,6 +49,31 @@ Most-specific-wins gives exceptions for free:
 10.0.0.5/32 → PASS    # 10.0.0.5 matches both; /32 is longer → PASS
 ```
 
+### Exact-match port rules and struct padding
+Port rules are keyed by (protocol, destination port) — an exact match, so a
+hash map. The key is a struct, which raises a C subtlety: compilers may insert
+invisible **padding bytes** between fields to align them, and C does not
+guarantee their contents. The map hashes *all* key bytes, so garbage padding
+means lookups silently miss; and the verifier rejects passing possibly
+uninitialised stack bytes to a helper (`invalid indirect read from stack`).
+Declaring the padding as a named field (`__u8 pad`) makes it a real member,
+which a designated initialiser is guaranteed to zero.
+
+### Why malformed packets must now be dropped
+Once drop rules exist, "malformed → PASS" is a bypass: a packet whose IP header
+says TCP but which is too short to hold a TCP header never reaches the port
+check. No legitimate packet is shorter than its own headers, so malformed
+packets are dropped.
+
+### IP fragments
+Large IP packets may be split into fragments. Only the first (offset 0)
+contains the TCP/UDP header; later ones carry payload at that position, so
+"ports" read from them are garbage. Non-first fragments are passed without L4
+inspection; the first fragment is filtered normally, and if it's dropped the
+receiver can't reassemble the packet. (Overlapping/tiny-fragment attacks are a
+known weakness of stateless fragment handling; conntrack/reassembly would be
+needed to fully close them.)
+
 ### Byte order inside map keys and values
 The map stores raw bytes. Our key mixes orders deliberately:
 - `prefixlen` is a normal integer → host (little-endian on x86).
@@ -67,6 +94,8 @@ value 01 00 00 00                  (1 LE)
 | `xdp_parse.c` → `xdp_fw.c` | Renamed | The program is now the firewall, not just a parser |
 | `xdp_fw.c` | Added `enum action`, `STAT_DROPPED`, rule map, rule check after IPv4 parsing | Decision logic |
 | `xdp_fw.c` | Step 1 map `src_blocklist` (hash) replaced in step 2 by `src_rules` (LPM trie) | CIDR support |
+| `xdp_fw.c` | Step 3: `struct port_key`, `port_rules` hash map, `port_rule_drops()` helper, TCP port check | Protocol/port rules |
+| `xdp_fw.c` | Step 3: malformed → `XDP_DROP`; `STAT_FRAGMENT` + non-first-fragment bypass of L4 | Close rule bypasses |
 | `xdp_fw.c` | Entry function renamed `xdp_parse` → `xdp_fw` | Consistency (no effect on loading, which uses `sec xdp`) |
 
 ## Code walkthrough
@@ -118,6 +147,35 @@ if (act && *act == ACT_DROP) {
 - The rule check runs **before L4 parsing**: an address rule doesn't need
   ports, so dropped packets cost as few instructions as possible.
 
+### Step 3: port rules
+
+```c
+struct port_key {
+    __u8  proto;
+    __u8  pad;      // always 0
+    __u16 dport;    // network byte order
+};
+```
+4 bytes, no hidden padding. `dport` stays in network order (copied straight
+from `tcp->dest`), so no per-packet byte swap.
+
+```c
+static __always_inline int port_rule_drops(__u8 proto, __u16 dport)
+{
+    struct port_key key = { .proto = proto, .pad = 0, .dport = dport };
+    __u32 *act = bpf_map_lookup_elem(&port_rules, &key);
+    return act && *act == ACT_DROP;
+}
+```
+Shared by TCP and UDP so both protocols apply rules identically.
+
+```c
+if (ip->frag_off & bpf_htons(IP_FRAG_OFFSET)) { count(STAT_FRAGMENT); return XDP_PASS; }
+```
+`frag_off` packs 3 flag bits and a 13-bit offset; masking with `0x1FFF`
+(converted to network order at compile time) tests "offset ≠ 0". The kernel's
+`IP_OFFSET` is in a non-uapi header, hence our own define.
+
 ## Design decisions
 
 | Decision | Alternative | Why |
@@ -127,10 +185,16 @@ if (act && *act == ACT_DROP) {
 | Key in network byte order | Convert to host order | No per-packet conversion; matches LPM's bit order requirement |
 | LPM trie replaces hash map | Keep both (hash for exact, trie for ranges) | A /32 prefix *is* an exact match; two maps = two lookups and unclear precedence. Cost: trie walk ≤ 32 steps vs O(1) hash — to be measured in milestone 9 |
 | Check before L4 parsing | Check after full parse | Earlier drop = fewer instructions under attack |
+| Port rules: separate hash keyed (proto, dport) | One combined 5-tuple ACL table | Exact match → O(1) hash; general multi-field classification (ranges/wildcards in several dimensions) is a much harder problem, not needed yet |
+| Rule combination: DROP from either table drops; src PASS is only an exception to a src DROP | src PASS = allowlist that skips port rules | Least surprising: an exception to a subnet block shouldn't silently disable port rules |
+| Explicit `pad` field in `port_key` | Rely on compiler layout / memset | Makes the zero-padding requirement visible and robust to field reordering |
+| Malformed → DROP | Keep PASS | PASS would let truncated packets bypass port rules |
+| Non-first fragments → PASS, uninspected | Drop all fragments / reassemble | Dropping breaks legitimate fragmented traffic; reassembly in XDP is impractical. First fragment still filtered |
 
 ## Problems hit
 
 - No load or verifier errors in steps 1–2.
+- Step 3: no load or verifier errors; tested TCP dport drop and rule removal on veth0.
 - A code comment initially claimed map keys *must* be on the stack; that's
   wrong for plain hash maps (bounds-checked packet pointers are accepted) and
   was corrected before commit.
@@ -157,6 +221,24 @@ sudo bpftool map dump name stats   # key 6 (dropped) counts the drops
 Why does blocking 10.0.0.2 break a ping *from* the host? XDP is on veth0's
 ingress: the echo request leaves fine, but the reply (source 10.0.0.2) is
 dropped on arrival.
+
+### Step 3: port rules
+
+```bash
+# host: listen on TCP 9000; netns: connect to it
+nc -l 9000 &
+sudo ip netns exec test sh -c 'echo hi | nc -w2 10.0.0.1 9000'   # expected: "hi" printed by the listener
+
+# drop TCP dport 9000      key = proto 06, pad 00, port 9000 = 0x2328 (network order)
+sudo bpftool map update name port_rules key hex 06 00 23 28 value hex 01 00 00 00
+nc -l 9000 &
+sudo ip netns exec test sh -c 'echo hi | nc -w2 10.0.0.1 9000'   # expected: nothing; SYN dropped
+sudo bpftool map dump name stats                                    # key 6 (dropped) increased
+
+sudo bpftool map delete name port_rules key hex 06 00 23 28
+```
+Note the direction: port rules match the **destination** port of packets
+arriving on veth0, i.e. connections *from* the namespace *to* the host.
 
 ## Viva / interview questions
 
@@ -193,3 +275,15 @@ dropped on arrival.
 10. **What does "stateless" mean, and what can't it do?** Each packet is judged
     alone. It can't express "allow replies to connections I started" — that
     needs connection tracking.
+
+11. **Why does `struct port_key` have an explicit `pad` field?** The map
+    hashes every key byte and the verifier rejects uninitialised stack bytes;
+    a named field is guaranteed zeroed by the initialiser, hidden padding isn't.
+
+12. **Why must malformed packets be dropped once rules exist?** A packet
+    claiming TCP but too short for a TCP header would otherwise skip the port
+    check entirely.
+
+13. **How are IP fragments handled, and what's the weakness?** Non-first
+    fragments are passed uninspected; the first fragment is filtered.
+    Overlapping-fragment tricks can still confuse a stateless filter.

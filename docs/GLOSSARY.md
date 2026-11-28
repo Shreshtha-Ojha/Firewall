@@ -51,7 +51,11 @@ use section names (`xdp`, `.maps`, `license`) to find programs and maps.
 protocol: `0x0800` IPv4, `0x86DD` IPv6, `0x0806` ARP.
 
 **Fragment (IP fragment)** — A piece of an IP packet that was split because it
-was too big for a link. Only the first fragment carries the TCP/UDP header.
+was too big for a link. Only the first fragment (offset 0) carries the TCP/UDP
+header; `frag_off` holds 3 flag bits and a 13-bit offset.
+
+**Exact match** — A lookup that only succeeds when every key byte equals a
+stored key (hash maps), as opposed to prefix/range matching.
 
 **Generic XDP (xdpgeneric / SKB mode)** — XDP run by the kernel after the
 `sk_buff` is created. Works everywhere; slower than native.
@@ -95,6 +99,10 @@ headers. Convert with `ntohs`/`htons` (16-bit), `ntohl`/`htonl` (32-bit).
 
 **Network namespace (netns)** — An isolated copy of the network stack with its
 own interfaces and routes. Used to simulate a second machine.
+
+**Padding (struct padding)** — Unnamed bytes a compiler inserts between
+struct fields for alignment. Their contents are unspecified, which breaks
+map-key matching and trips the verifier's uninitialised-memory check.
 
 **Per-CPU map** — Map variant where each CPU has its own copy of each value,
 avoiding contention; user space sums the copies.
