@@ -33,15 +33,24 @@ struct {
     __type(value, __u64);
 } stats SEC(".maps");
 
-// Source-IP blocklist. Written by user space at runtime, read per packet.
-// Key: IPv4 source address in NETWORK byte order (as it sits in the packet).
-// Value: enum action.
+// LPM trie key. The layout is fixed by the kernel: a u32 prefix length
+// (host byte order) followed by the address bytes (network byte order,
+// because the trie matches bits from the most significant end).
+struct lpm_v4_key {
+    __u32 prefixlen;
+    __u32 addr;
+};
+
+// Source-address rules, e.g. 10.0.0.0/24 -> DROP, 10.0.0.5/32 -> PASS.
+// A lookup returns the value of the LONGEST matching prefix.
+// Written by user space at runtime, read per packet.
 struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
     __uint(max_entries, 1024);
-    __type(key, __u32);
-    __type(value, __u32);
-} src_blocklist SEC(".maps");
+    __type(key, struct lpm_v4_key);
+    __type(value, __u32);                   // enum action
+    __uint(map_flags, BPF_F_NO_PREALLOC);   // required for LPM tries
+} src_rules SEC(".maps");
 
 static __always_inline void count(__u32 idx)
 {
@@ -82,14 +91,16 @@ int xdp_parse(struct xdp_md *ctx)
     if ((void *)ip + ip_hlen > data_end)    // options must fit in the packet too
         goto malformed;
 
-    // ---- Rule check: source-IP blocklist ----
+    // ---- Rule check: source-address rules ----
     // Done right after L3 parsing: an IP rule doesn't need the L4 header,
     // so we drop as early (cheaply) as possible.
-    // Copy the key to the stack. Passing &ip->saddr would also verify (it's
-    // bounds-checked packet memory), but a stack copy is the usual idiom and
-    // keeps working when we later build multi-field keys.
-    __u32 saddr = ip->saddr;
-    __u32 *act = bpf_map_lookup_elem(&src_blocklist, &saddr);
+    // The lookup key is the full address as a /32; the trie finds the most
+    // specific stored prefix that contains it.
+    struct lpm_v4_key key = {
+        .prefixlen = 32,
+        .addr      = ip->saddr,
+    };
+    __u32 *act = bpf_map_lookup_elem(&src_rules, &key);
     if (act && *act == ACT_DROP) {
         count(STAT_DROPPED);
         return XDP_DROP;
