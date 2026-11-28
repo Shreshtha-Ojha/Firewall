@@ -1,5 +1,6 @@
-// Milestone 2: verifier-safe parsing Ethernet -> IPv4 -> TCP/UDP.
-// Observes only: every packet is passed, and we count what we saw.
+// XDP firewall.
+//  - Milestone 2: verifier-safe parsing Ethernet -> IPv4 -> TCP/UDP.
+//  - Milestone 3: stateless rules from BPF maps (step 1: source-IP blocklist).
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/ip.h>
@@ -16,7 +17,13 @@ enum stat_idx {
     STAT_ICMP,
     STAT_OTHER_L4,
     STAT_MALFORMED,     // truncated / bogus headers
+    STAT_DROPPED,       // dropped by a rule
     STAT_MAX,
+};
+
+enum action {
+    ACT_PASS = 0,
+    ACT_DROP = 1,
 };
 
 struct {
@@ -25,6 +32,16 @@ struct {
     __type(key, __u32);
     __type(value, __u64);
 } stats SEC(".maps");
+
+// Source-IP blocklist. Written by user space at runtime, read per packet.
+// Key: IPv4 source address in NETWORK byte order (as it sits in the packet).
+// Value: enum action.
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 1024);
+    __type(key, __u32);
+    __type(value, __u32);
+} src_blocklist SEC(".maps");
 
 static __always_inline void count(__u32 idx)
 {
@@ -64,6 +81,19 @@ int xdp_parse(struct xdp_md *ctx)
         goto malformed;
     if ((void *)ip + ip_hlen > data_end)    // options must fit in the packet too
         goto malformed;
+
+    // ---- Rule check: source-IP blocklist ----
+    // Done right after L3 parsing: an IP rule doesn't need the L4 header,
+    // so we drop as early (cheaply) as possible.
+    // Copy the key to the stack. Passing &ip->saddr would also verify (it's
+    // bounds-checked packet memory), but a stack copy is the usual idiom and
+    // keeps working when we later build multi-field keys.
+    __u32 saddr = ip->saddr;
+    __u32 *act = bpf_map_lookup_elem(&src_blocklist, &saddr);
+    if (act && *act == ACT_DROP) {
+        count(STAT_DROPPED);
+        return XDP_DROP;
+    }
 
     void *l4 = (void *)ip + ip_hlen;
 
