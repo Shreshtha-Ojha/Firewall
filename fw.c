@@ -3,13 +3,25 @@
 //   fw load <ifname>     load xdp_fw, pin its maps, attach (generic mode)
 //   fw unload <ifname>   detach and remove the pinned maps
 //   fw stats             print packet counters
+//   fw add src <a.b.c.d/len> <drop|pass>
+//   fw add port <tcp|udp> <port> <drop|pass>
+//   fw del src <a.b.c.d/len>              (exercise: not implemented yet)
+//   fw del port <tcp|udp> <port>          (exercise: not implemented yet)
+//   fw list
 //
 // The XDP program and its maps outlive this process: the interface holds a
 // reference to the program, and the maps are pinned under PIN_DIR so later
 // invocations (fw stats, fw add, ...) can find them.
+//
+// Byte order: rule keys are stored exactly as the fields appear in packets
+// (network order), so the XDP hot path never converts. All conversion
+// happens here, once, when a human types a rule.
+#include <arpa/inet.h>         // inet_pton, inet_ntop, htons, ntohs
 #include <errno.h>
 #include <net/if.h>
+#include <netinet/in.h>        // IPPROTO_TCP, IPPROTO_UDP
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <linux/if_link.h>     // XDP_FLAGS_*
@@ -179,14 +191,239 @@ static int cmd_stats(void)
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Parsing: human text -> map keys/values (network byte order where needed)
+// ---------------------------------------------------------------------------
+
+// "10.0.0.0/24" -> {prefixlen=24, addr=0x0a000000 in network order}.
+// A bare address ("10.0.0.2") means /32. Host bits beyond the prefix are
+// cleared so that 10.0.0.5/24 and 10.0.0.0/24 are stored (and listed) as
+// the same rule.
+static int parse_cidr(const char *s, struct lpm_v4_key *key)
+{
+    char buf[32];
+    if (strlen(s) >= sizeof(buf)) {
+        fprintf(stderr, "invalid CIDR '%s'\n", s);
+        return -1;
+    }
+    strcpy(buf, s);
+
+    unsigned long len = 32;
+    char *slash = strchr(buf, '/');
+    if (slash) {
+        *slash = '\0';
+        char *end;
+        errno = 0;
+        len = strtoul(slash + 1, &end, 10);
+        if (errno || end == slash + 1 || *end || len > 32) {
+            fprintf(stderr, "invalid prefix length in '%s' (0-32)\n", s);
+            return -1;
+        }
+    }
+
+    struct in_addr a;
+    // inet_pton writes the address in NETWORK byte order: exactly the
+    // representation the packet (and therefore the trie) uses.
+    if (inet_pton(AF_INET, buf, &a) != 1) {
+        fprintf(stderr, "invalid IPv4 address '%s'\n", buf);
+        return -1;
+    }
+
+    // Build the mask in host order (where shifting makes sense), then
+    // convert it to network order to apply it to the network-order address.
+    // len == 0 is special-cased: shifting a 32-bit value by 32 is undefined.
+    __u32 mask = len ? htonl(~0u << (32 - len)) : 0;
+    if (a.s_addr & ~mask) {
+        char norm[INET_ADDRSTRLEN];
+        struct in_addr n = { .s_addr = a.s_addr & mask };
+        inet_ntop(AF_INET, &n, norm, sizeof(norm));
+        fprintf(stderr, "note: %s has host bits set; using %s/%lu\n", s, norm, len);
+    }
+
+    key->prefixlen = (__u32)len;      // host order (kernel reads it natively)
+    key->addr      = a.s_addr & mask; // network order
+    return 0;
+}
+
+static int parse_proto(const char *s, __u8 *proto)
+{
+    if (!strcmp(s, "tcp")) { *proto = IPPROTO_TCP; return 0; }
+    if (!strcmp(s, "udp")) { *proto = IPPROTO_UDP; return 0; }
+    fprintf(stderr, "invalid protocol '%s' (tcp|udp)\n", s);
+    return -1;
+}
+
+static const char *proto_name(__u8 proto)
+{
+    return proto == IPPROTO_TCP ? "tcp" : proto == IPPROTO_UDP ? "udp" : "?";
+}
+
+// "tcp" "22" -> {proto=6, pad=0, dport=htons(22)}
+static int parse_port_key(const char *proto_s, const char *port_s, struct port_key *key)
+{
+    memset(key, 0, sizeof(*key));     // pad (and any future field) = 0
+    if (parse_proto(proto_s, &key->proto))
+        return -1;
+
+    char *end;
+    errno = 0;
+    unsigned long port = strtoul(port_s, &end, 10);
+    if (errno || end == port_s || *end || port == 0 || port > 65535) {
+        fprintf(stderr, "invalid port '%s' (1-65535)\n", port_s);
+        return -1;
+    }
+    key->dport = htons((__u16)port);  // network order, as in tcphdr->dest
+    return 0;
+}
+
+static int parse_action(const char *s, __u32 *act)
+{
+    if (!strcmp(s, "drop")) { *act = ACT_DROP; return 0; }
+    if (!strcmp(s, "pass")) { *act = ACT_PASS; return 0; }
+    fprintf(stderr, "invalid action '%s' (drop|pass)\n", s);
+    return -1;
+}
+
+static const char *action_name(__u32 act)
+{
+    return act == ACT_DROP ? "drop" : act == ACT_PASS ? "pass" : "?";
+}
+
+// ---------------------------------------------------------------------------
+// Rule commands
+// ---------------------------------------------------------------------------
+
+static int update_rule(const char *map, const void *key, __u32 act)
+{
+    int fd = open_pinned(map);
+    if (fd < 0)
+        return 1;
+    // BPF_ANY: insert, or overwrite an existing rule's action.
+    int err = bpf_map_update_elem(fd, key, &act, BPF_ANY);
+    if (err)
+        fprintf(stderr, "failed to update %s: %s\n", map, strerror(errno));
+    close(fd);
+    return err ? 1 : 0;
+}
+
+// fw add src <cidr> <action> | fw add port <proto> <port> <action>
+static int cmd_add(int argc, char **argv)
+{
+    __u32 act;
+    if (argc == 3 && !strcmp(argv[0], "src")) {
+        struct lpm_v4_key key;
+        if (parse_cidr(argv[1], &key) || parse_action(argv[2], &act))
+            return 2;
+        return update_rule("src_rules", &key, act);
+    }
+    if (argc == 4 && !strcmp(argv[0], "port")) {
+        struct port_key key;
+        if (parse_port_key(argv[1], argv[2], &key) || parse_action(argv[3], &act))
+            return 2;
+        return update_rule("port_rules", &key, act);
+    }
+    fprintf(stderr, "usage: fw add src <a.b.c.d/len> <drop|pass>\n"
+                    "       fw add port <tcp|udp> <port> <drop|pass>\n");
+    return 2;
+}
+
+// fw del src <cidr> | fw del port <proto> <port>
+static int cmd_del(int argc, char **argv)
+{
+    // TODO(you): implement rule deletion.
+    //  - Reuse parse_cidr() / parse_port_key() to build the key, exactly as
+    //    cmd_add does (no action argument here).
+    //  - Open the right pinned map with open_pinned("src_rules"/"port_rules").
+    //  - Call bpf_map_delete_elem(fd, &key). It returns 0 on success, or -1
+    //    with errno set.
+    //  - If errno == ENOENT the rule didn't exist: print a friendly
+    //    "no such rule" instead of a raw strerror, and return 1.
+    //  - close(fd) on every path.
+    //  - Mind the LPM detail: deleting 10.0.0.0/24 must not remove a /32
+    //    inside it. Test that the /32 survives (fw list).
+    (void)argc; (void)argv;
+    fprintf(stderr, "fw del: not implemented yet (see TODO in fw.c)\n");
+    return 1;
+}
+
+static int list_src_rules(void)
+{
+    int fd = open_pinned("src_rules");
+    if (fd < 0)
+        return 1;
+
+    printf("source rules (longest prefix wins):\n");
+    struct lpm_v4_key cur, next;
+    void *prev = NULL;                     // NULL = "give me the first key"
+    int n = 0;
+    while (!bpf_map_get_next_key(fd, prev, &next)) {
+        __u32 act;
+        if (!bpf_map_lookup_elem(fd, &next, &act)) {
+            char ip[INET_ADDRSTRLEN];
+            struct in_addr a = { .s_addr = next.addr };
+            inet_ntop(AF_INET, &a, ip, sizeof(ip));
+            printf("  %s/%u -> %s\n", ip, next.prefixlen, action_name(act));
+            n++;
+        }
+        cur = next;
+        prev = &cur;
+    }
+    if (errno != ENOENT)                   // ENOENT = normal end of iteration
+        fprintf(stderr, "iteration failed: %s\n", strerror(errno));
+    if (!n)
+        printf("  (none)\n");
+    close(fd);
+    return 0;
+}
+
+static int list_port_rules(void)
+{
+    int fd = open_pinned("port_rules");
+    if (fd < 0)
+        return 1;
+
+    printf("port rules (protocol, destination port):\n");
+    struct port_key cur, next;
+    void *prev = NULL;
+    int n = 0;
+    while (!bpf_map_get_next_key(fd, prev, &next)) {
+        __u32 act;
+        if (!bpf_map_lookup_elem(fd, &next, &act)) {
+            printf("  %s %u -> %s\n", proto_name(next.proto),
+                   ntohs(next.dport), action_name(act));
+            n++;
+        }
+        cur = next;
+        prev = &cur;
+    }
+    if (errno != ENOENT)
+        fprintf(stderr, "iteration failed: %s\n", strerror(errno));
+    if (!n)
+        printf("  (none)\n");
+    close(fd);
+    return 0;
+}
+
+static int cmd_list(void)
+{
+    int rc = list_src_rules();
+    rc |= list_port_rules();
+    return rc;
+}
+
 static void usage(const char *prog)
 {
     fprintf(stderr,
             "usage:\n"
             "  %s load <ifname>\n"
             "  %s unload <ifname>\n"
-            "  %s stats\n",
-            prog, prog, prog);
+            "  %s stats\n"
+            "  %s add src <a.b.c.d/len> <drop|pass>\n"
+            "  %s add port <tcp|udp> <port> <drop|pass>\n"
+            "  %s del src <a.b.c.d/len>\n"
+            "  %s del port <tcp|udp> <port>\n"
+            "  %s list\n",
+            prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv)
@@ -197,6 +434,12 @@ int main(int argc, char **argv)
         return cmd_unload(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "stats"))
         return cmd_stats();
+    if (argc >= 2 && !strcmp(argv[1], "add"))
+        return cmd_add(argc - 2, argv + 2);
+    if (argc >= 2 && !strcmp(argv[1], "del"))
+        return cmd_del(argc - 2, argv + 2);
+    if (argc == 2 && !strcmp(argv[1], "list"))
+        return cmd_list();
     usage(argv[0]);
     return 2;
 }

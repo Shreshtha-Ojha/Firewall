@@ -22,3 +22,6 @@
 | 2026-11-28 | Maps pinned under `/sys/fs/bpf/xdp_fw`, pin paths set by the loader | Separate CLI invocations must find the same maps; BPF code stays loader-agnostic |
 | 2026-11-28 | Attach via netlink (`bpf_xdp_attach`) with `UPDATE_IF_NOEXIST`, not `bpf_link` | Attachment persists after the loader exits; never clobber an existing program |
 | 2026-11-28 | `fw unload` removes pinned maps (rules are not persisted) | Predictable clean slate; persistence can come later |
+| 2026-11-28 | CLI converts byte order once at rule entry; keys stored in packet format | Hot path never converts |
+| 2026-11-28 | CLI normalises CIDR host bits (with a note) | Same matching, truthful listing, no duplicate-looking rules |
+| 2026-11-28 | `fw add` uses `BPF_ANY` (insert or overwrite) | Re-adding with a new action is the usual intent |

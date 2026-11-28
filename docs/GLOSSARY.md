@@ -75,6 +75,9 @@ run (XDP, TC, kprobes, ...).
 **Internal map** — A map libbpf creates automatically for a BPF object's
 global data sections (`.rodata`, `.data`, `.bss`), named `<object>.<section>`.
 
+**Host bits** — The bits of an address after the CIDR prefix; they identify
+a host within the network and are ignored by prefix matching.
+
 **IHL (Internet Header Length)** — 4-bit IPv4 field: header length in 32-bit
 words (5–15 → 20–60 bytes).
 

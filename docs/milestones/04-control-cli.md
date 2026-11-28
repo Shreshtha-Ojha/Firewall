@@ -2,7 +2,7 @@
 
 **Status:** in progress.
 - Step 1 — build system, shared header, `fw load` / `fw unload` / `fw stats`: done, tested on veth0.
-- Step 2 — rule commands (`add` / `del` / `list`): next.
+- Step 2 — `fw add` / `fw list`: done, tested on veth0. `fw del`: exercise (TODO in `fw.c`).
 
 ## Goal
 
@@ -56,6 +56,21 @@ mechanism `ip link` uses. Flags used:
 - `XDP_FLAGS_UPDATE_IF_NOEXIST` — fail with `EBUSY` instead of replacing an
   already attached program.
 
+### Translating at the edge (step 2)
+The BPF program works purely in packet format (network byte order, protocol
+numbers). Humans type `10.0.0.0/24` and `tcp 22`. The CLI converts **once**,
+when the rule is written, so the per-packet path never converts anything.
+- `inet_pton(AF_INET, "10.0.0.0", &a)` yields the address already in network
+  order — exactly the LPM key's `addr`. Adding `htonl` would be a bug.
+- A port parsed with `strtoul` is a host integer, so it *does* need `htons`.
+
+### Iterating a map
+Maps have no "dump everything" call. `bpf_map_get_next_key(fd, prev, &next)`
+returns the key after `prev` (`prev = NULL` → first key) and fails with
+`ENOENT` at the end. Works on hash maps and LPM tries. If the map is modified
+during the walk, a hash map may restart from the beginning (duplicates are
+possible) — acceptable for a listing.
+
 ## Files changed
 
 | File | Change | Why |
@@ -65,6 +80,7 @@ mechanism `ip link` uses. Flags used:
 | `Makefile` | Created: `xdp_fw.o` → `xdp_fw.skel.h` → `fw` | Three-stage build; skeleton must be regenerated whenever the BPF code changes |
 | `fw.c` | Created: `load`, `unload`, `stats` | The control tool |
 | `.gitignore` | Added `fw` | Build output |
+| `fw.c` (step 2) | `parse_cidr`, `parse_port_key`, `parse_action`; `add`, `list`; `del` stub | Rule management in human terms |
 
 ## Code walkthrough (`fw.c`)
 
@@ -122,6 +138,49 @@ static const char *const stat_names[STAT_MAX] = { [STAT_TCP] = "tcp", ... };
 Designated array initialisers keyed by the shared enum, so names can't drift
 out of order with the indices.
 
+### Step 2: parsing and rule commands
+
+```c
+__u32 mask = len ? htonl(~0u << (32 - len)) : 0;
+key->prefixlen = (__u32)len;
+key->addr      = a.s_addr & mask;
+```
+- The mask is built in **host order**, where "the top `len` bits" is a simple
+  shift, then converted to network order to match `a.s_addr`.
+- `len == 0` is special-cased: shifting a 32-bit value by 32 is undefined
+  behaviour in C (on x86 it'd leave the value unchanged → mask all ones).
+- Host bits are cleared and a note printed, so `10.0.0.5/24` is stored as
+  `10.0.0.0/24`. The trie only compares the first `len` bits, so both match the
+  same packets, but un-normalised keys would list confusingly.
+- `prefixlen` stays host order; `addr` network order (see milestone 3).
+
+```c
+memset(key, 0, sizeof(*key));
+...
+key->dport = htons((__u16)port);
+```
+`memset` guarantees `pad` (and any field added later) is zero, so the bytes
+match what the XDP program builds with its designated initialiser.
+
+```c
+int err = bpf_map_update_elem(fd, key, &act, BPF_ANY);
+```
+`BPF_ANY` = insert or overwrite. (`BPF_NOEXIST` would fail on an existing
+key; `BPF_EXIST` only updates existing keys.)
+
+```c
+void *prev = NULL;
+while (!bpf_map_get_next_key(fd, prev, &next)) {
+    ...
+    cur = next;
+    prev = &cur;
+}
+if (errno != ENOENT) /* real error */;
+```
+`prev` starts as NULL ("first key"), then points at a copy of the last key
+returned. (The kernel copies `prev` in before writing `next`, so one buffer
+would also work; two make the "previous vs next" roles explicit.)
+
 ## Design decisions
 
 | Decision | Alternative | Why |
@@ -131,6 +190,9 @@ out of order with the indices.
 | Pin paths set in user space | `__uint(pinning, LIBBPF_PIN_BY_NAME)` in map definitions | Keeps BPF code independent of the loader |
 | Netlink attach (`bpf_xdp_attach`) | `bpf_link` (`bpf_program__attach_xdp`) | A link is detached when its last fd closes, so the loader would need to stay running or pin the link; netlink attach persists, matching `ip link` behaviour |
 | `UPDATE_IF_NOEXIST` | Silently replace | Don't clobber another program by accident |
+| CLI normalises CIDR host bits | Store as typed / reject | Same matching either way; normalising keeps `list` truthful and avoids "duplicate-looking" rules. Reject would be stricter but unfriendly |
+| Ports 1–65535 only | Allow 0 | Port 0 is reserved and never a valid destination |
+| `BPF_ANY` on add | `BPF_NOEXIST` + separate "replace" | Re-adding a rule with a new action is the common intent |
 | `unload` deletes pinned maps (rules lost) | Keep rules across unload/load | Simple, predictable "clean slate"; persistence can be added later |
 
 ## Problems hit
@@ -183,6 +245,25 @@ sudo ./fw unload veth0
 ip link show veth0                             # no xdpgeneric
 ```
 
+### Step 2: rules via `fw`
+
+```bash
+sudo ./fw load veth0
+sudo ./fw add src 10.0.0.5/24 drop     # note: host bits set; using 10.0.0.0/24
+sudo ./fw add src 10.0.0.2 pass        # bare address = /32
+sudo ./fw add port tcp 9000 drop
+sudo ./fw list
+# source rules (longest prefix wins):
+#   10.0.0.0/24 -> drop
+#   10.0.0.2/32 -> pass
+# port rules (protocol, destination port):
+#   tcp 9000 -> drop
+ping -c2 10.0.0.2                      # replies (the /32 pass wins)
+sudo bpftool map dump name port_rules  # raw bytes: key 06 00 23 28 — identical to milestone 3
+```
+Order of the listed source rules is the trie's internal order, not insertion
+order.
+
 ## Viva / interview questions
 
 1. **Why are maps pinned?** So separate processes can find the same map by
@@ -221,3 +302,15 @@ ip link show veth0                             # no xdpgeneric
 11. **Your object defines three maps but `bpftool map list` shows four. Why?**
     libbpf creates internal maps for global data sections; `.rodata` holds the
     `bpf_printk` format strings.
+
+12. **Why does `fw` not call `htonl` on the result of `inet_pton`?** It's
+    already in network byte order; converting again would reverse it on x86.
+
+13. **Why special-case prefix length 0 when building the mask?** `x << 32` on a
+    32-bit type is undefined behaviour in C.
+
+14. **How do you list all entries of a BPF map?** Walk keys with
+    `bpf_map_get_next_key` starting from NULL until `ENOENT`, looking each up.
+
+15. **What rule gives default-deny with this design?** `fw add src 0.0.0.0/0
+    drop` — every address matches /0, and any longer prefix overrides it.

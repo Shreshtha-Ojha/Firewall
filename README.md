@@ -12,7 +12,7 @@ iptables and nftables.
 | 1 | Toolchain + XDP packet counter | Done |
 | 2 | Safe packet parsing (Ethernet → IPv4 → TCP/UDP) | Done except UDP |
 | 3 | Stateless rules in BPF maps | In progress (CIDR source + TCP port rules; UDP pending) |
-| 4 | User-space control CLI | In progress (load/unload/stats) |
+| 4 | User-space control CLI | In progress (load/unload/stats/add/list; del pending) |
 | 5 | Connection tracking | — |
 | 6 | SYN-flood mitigation + rate limiting | — |
 | 7 | Live web dashboard | — |
@@ -36,20 +36,18 @@ sudo ./fw unload veth0         # detach and remove maps (rules are lost)
 ```
 Remove the network with `sudo ./setup_net.sh down`.
 
-## Rules (raw bpftool, until `fw add/del` exist)
+## Rules
 
 Source rules are CIDR prefixes (longest match wins); port rules match
 (protocol, destination port). No match = allow; DROP from either table drops.
 
 ```bash
-# drop 10.0.0.0/24      key = prefixlen (LE u32) + address (network order)
-sudo bpftool map update name src_rules key hex 18 00 00 00 0a 00 00 00 value hex 01 00 00 00
-# allow 10.0.0.2/32 as an exception
-sudo bpftool map update name src_rules key hex 20 00 00 00 0a 00 00 02 value hex 00 00 00 00
-sudo bpftool map dump name src_rules
-# drop TCP to port 9000   key = proto (06) + pad (00) + port in network order (23 28)
-sudo bpftool map update name port_rules key hex 06 00 23 28 value hex 01 00 00 00
-sudo bpftool map dump name stats   # 0 non-IPv4, 1 TCP, 2 UDP, 3 ICMP, 4 other, 5 malformed, 6 dropped, 7 fragment
+sudo ./fw add src 10.0.0.0/24 drop     # block a subnet
+sudo ./fw add src 10.0.0.2 pass        # except one host (/32)
+sudo ./fw add port tcp 22 drop         # block TCP to port 22
+sudo ./fw add src 0.0.0.0/0 drop       # default-deny (longer prefixes override)
+sudo ./fw list
+sudo ./fw stats   # non_ipv4 tcp udp icmp other_l4 malformed dropped fragment
 ```
 
 ## Documentation
