@@ -8,6 +8,7 @@
 //   fw del src <a.b.c.d/len>              (exercise: not implemented yet)
 //   fw del port <tcp|udp> <port>          (exercise: not implemented yet)
 //   fw list
+//   fw conntrack                          (alias: fw ct)
 //
 // The XDP program and its maps outlive this process: the interface holds a
 // reference to the program, and the maps are pinned under PIN_DIR so later
@@ -23,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>              // clock_gettime(CLOCK_MONOTONIC)
 #include <unistd.h>
 #include <linux/if_link.h>     // XDP_FLAGS_*
 #include <bpf/bpf.h>
@@ -34,7 +36,7 @@
 #define PIN_DIR "/sys/fs/bpf/xdp_fw"
 
 // Every map the program defines, by name. Used for pinning and cleanup.
-static const char *const map_names[] = { "stats", "src_rules", "port_rules" };
+static const char *const map_names[] = { "stats", "src_rules", "port_rules", "conntrack" };
 #define N_MAPS (sizeof(map_names) / sizeof(map_names[0]))
 
 static const char *const stat_names[STAT_MAX] = {
@@ -46,6 +48,7 @@ static const char *const stat_names[STAT_MAX] = {
     [STAT_MALFORMED] = "malformed",
     [STAT_DROPPED]   = "dropped",
     [STAT_FRAGMENT]  = "fragment",
+    [STAT_CT_NEW]    = "ct_new",
 };
 
 static void pin_path(char *buf, size_t n, const char *map)
@@ -411,6 +414,60 @@ static int cmd_list(void)
     return rc;
 }
 
+// ---------------------------------------------------------------------------
+// Connection table
+// ---------------------------------------------------------------------------
+
+static void fmt_endpoint(char *buf, size_t n, __u32 addr, __u16 port)
+{
+    char ip[INET_ADDRSTRLEN];
+    struct in_addr a = { .s_addr = addr };
+    inet_ntop(AF_INET, &a, ip, sizeof(ip));
+    snprintf(buf, n, "%s:%u", ip, ntohs(port));
+}
+
+static int cmd_conntrack(void)
+{
+    int fd = open_pinned("conntrack");
+    if (fd < 0)
+        return 1;
+
+    // bpf_ktime_get_ns() in the kernel is CLOCK_MONOTONIC, so ages can be
+    // computed against the same clock here.
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    __u64 now = (__u64)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+
+    printf("%-5s %-21s    %-21s %8s %8s %8s %8s\n",
+           "proto", "initiator", "responder", "pkts>", "pkts<", "age_s", "idle_s");
+    struct ct_key cur, next;
+    void *prev = NULL;
+    int n = 0;
+    while (!bpf_map_get_next_key(fd, prev, &next)) {
+        struct ct_entry e;
+        if (!bpf_map_lookup_elem(fd, &next, &e)) {
+            char lo[32], hi[32];
+            fmt_endpoint(lo, sizeof(lo), next.addr_lo, next.port_lo);
+            fmt_endpoint(hi, sizeof(hi), next.addr_hi, next.port_hi);
+            const char *ini = e.orig_is_lo ? lo : hi;
+            const char *rsp = e.orig_is_lo ? hi : lo;
+            printf("%-5s %-21s -> %-21s %8llu %8llu %8.1f %8.1f\n",
+                   proto_name(next.proto), ini, rsp,
+                   (unsigned long long)e.pkts_orig,
+                   (unsigned long long)e.pkts_reply,
+                   (now - e.created_ns) / 1e9, (now - e.last_seen_ns) / 1e9);
+            n++;
+        }
+        cur = next;
+        prev = &cur;
+    }
+    if (errno != ENOENT)
+        fprintf(stderr, "iteration failed: %s\n", strerror(errno));
+    printf("%d connection(s)\n", n);
+    close(fd);
+    return 0;
+}
+
 static void usage(const char *prog)
 {
     fprintf(stderr,
@@ -422,8 +479,9 @@ static void usage(const char *prog)
             "  %s add port <tcp|udp> <port> <drop|pass>\n"
             "  %s del src <a.b.c.d/len>\n"
             "  %s del port <tcp|udp> <port>\n"
-            "  %s list\n",
-            prog, prog, prog, prog, prog, prog, prog, prog);
+            "  %s list\n"
+            "  %s conntrack | ct\n",
+            prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv)
@@ -440,6 +498,8 @@ int main(int argc, char **argv)
         return cmd_del(argc - 2, argv + 2);
     if (argc == 2 && !strcmp(argv[1], "list"))
         return cmd_list();
+    if (argc == 2 && (!strcmp(argv[1], "conntrack") || !strcmp(argv[1], "ct")))
+        return cmd_conntrack();
     usage(argv[0]);
     return 2;
 }

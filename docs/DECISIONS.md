@@ -25,3 +25,7 @@
 | 2026-11-28 | CLI converts byte order once at rule entry; keys stored in packet format | Hot path never converts |
 | 2026-11-28 | CLI normalises CIDR host bits (with a note) | Same matching, truthful listing, no duplicate-looking rules |
 | 2026-11-28 | `fw add` uses `BPF_ANY` (insert or overwrite) | Re-adding with a new action is the usual intent |
+| 2026-11-28 | Conntrack key normalised (smaller endpoint first) + `orig_is_lo` flag | One entry and one lookup for both directions |
+| 2026-11-28 | Conntrack map is `LRU_HASH` | A full `HASH` rejects inserts, so a flood would block all new tracking |
+| 2026-11-28 | Conntrack entries created only by TCP SYN without ACK, after rule checks | Stray or dropped packets can't fill the table |
+| 2026-11-28 | `_Static_assert` on every shared key/value size | Hidden padding breaks the build instead of lookups |

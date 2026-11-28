@@ -1,15 +1,15 @@
 # Architecture
 
-_Current as of milestone 4, step 1 (UDP port rules pending)._
+_Current as of milestone 5, step 1 (UDP port rules pending)._
 
 ## Components
 
 | Component | Where it runs | What it does |
 |---|---|---|
 | `xdp_fw.c` → `xdp_fw.o` | Kernel, XDP hook on `veth0` (generic mode) | Parses each received packet, applies rules, returns a verdict, updates counters |
-| BPF maps (`stats`, `src_rules`, `port_rules`) | Kernel memory | Shared state between the program and user space |
+| BPF maps (`stats`, `src_rules`, `port_rules`, `conntrack`) | Kernel memory | Shared state between the program and user space |
 | `fw_common.h` | Both | Shared map key/value layouts, actions, stat indices |
-| `fw` (`fw.c` + generated `xdp_fw.skel.h`) | User space (root) | Loads/attaches the program (BPF object embedded), pins maps, reads stats; rule commands next |
+| `fw` (`fw.c` + generated `xdp_fw.skel.h`) | User space (root) | Loads/attaches the program (BPF object embedded), pins maps; stats, rule add/list, conntrack listing |
 | `/sys/fs/bpf/xdp_fw/` | bpffs | Pinned maps: how separate `fw` invocations find the same maps |
 | `bpftool` | User space | Still used for rule edits until `fw add/del` exist; debugging |
 | `setup_net.sh` | User space (root) | Creates the test network |
@@ -27,7 +27,7 @@ fw.c + fw_common.h + xdp_fw.skel.h --cc -lbpf--> fw
 ```mermaid
 flowchart LR
     L["fw load veth0"] -- "open/load (verifier)" --> K[(kernel: xdp_fw prog + maps)]
-    L -- pin --> P["/sys/fs/bpf/xdp_fw/{stats,src_rules,port_rules}"]
+    L -- pin --> P["/sys/fs/bpf/xdp_fw/{stats,src_rules,port_rules,conntrack}"]
     L -- "bpf_xdp_attach (netlink)" --> V[veth0 XDP hook]
     S["fw stats"] -- bpf_obj_get --> P
     P -. refers to .-> K
@@ -65,7 +65,7 @@ flowchart TD
     G -- no --> M
     G -- yes --> T[stats.tcp++] --> P{port_rules&#91;TCP, dport&#93;<br/>== DROP?}
     P -- yes --> X
-    P -- no --> TP[XDP_PASS]
+    P -- no --> CT[ct_track: update entry,<br/>or create on SYN w/o ACK] --> TP[XDP_PASS]
     F -- UDP --> U[TODO: parse UDP<br/>+ port rules<br/>XDP_PASS]
     F -- ICMP --> I[stats.icmp++<br/>XDP_PASS]
     F -- other --> O[stats.other_l4++<br/>XDP_PASS]
@@ -78,9 +78,10 @@ flowchart TD
 | `stats` | `ARRAY`, 8 entries | `__u32` index (`enum stat_idx`) | `__u64` counter | XDP program (atomic add) | user space |
 | `src_rules` | `LPM_TRIE`, ≤1024 entries, `BPF_F_NO_PREALLOC` | `{__u32 prefixlen (host order); __u32 addr (network order)}` | `__u32` action: 0 PASS, 1 DROP | user space | XDP program |
 | `port_rules` | `HASH`, ≤1024 entries | `{__u8 proto; __u8 pad=0; __u16 dport (network order)}` | `__u32` action | user space | XDP program |
+| `conntrack` | `LRU_HASH`, 65,536 entries | `ct_key` (16 B): normalised `{addr_lo, addr_hi, port_lo, port_hi, proto, pad[3]}`, network order | `ct_entry` (40 B): created/last-seen ns, packets per direction, `orig_is_lo` | XDP program | user space (`fw ct`) |
 
 `stats` indices: 0 non-IPv4, 1 TCP, 2 UDP, 3 ICMP, 4 other L4, 5 malformed,
-6 dropped, 7 non-first fragment.
+6 dropped, 7 non-first fragment, 8 conntrack entries created.
 
 ## Rule semantics
 
@@ -90,8 +91,10 @@ flowchart TD
   table drops; a source PASS is only an exception to a source DROP.
 - Malformed packets are dropped. Non-first IP fragments are passed without
   L4 inspection.
+- TCP packets that pass the rules are recorded in `conntrack` (observe only:
+  no packet is dropped based on connection state yet). Only ingress is seen.
 
 ## Not yet built
 
-User-space CLI (M4), connection tracking (M5), SYN-flood/rate limiting (M6),
+`fw del` (M4 exercise), TC egress / TCP state machine / enforcement / timeouts (M5), SYN-flood/rate limiting (M6),
 dashboard (M7), attack demo (M8), benchmarks (M9).

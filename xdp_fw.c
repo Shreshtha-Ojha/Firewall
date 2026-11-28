@@ -3,6 +3,7 @@
 //  - Milestone 3: stateless rules from BPF maps:
 //      CIDR source rules (LPM trie) + protocol/destination-port rules (hash).
 //  - Milestone 4: shared definitions moved to fw_common.h.
+//  - Milestone 5: connection tracking (step 1: record TCP flows, observe only).
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/ip.h>
@@ -43,6 +44,16 @@ struct {
     __type(value, __u32);                   // enum action
 } port_rules SEC(".maps");
 
+// Connection table. LRU so that when it's full (e.g. during a SYN flood) the
+// least-recently-used entry is evicted, instead of inserts failing and no new
+// connection ever being tracked again.
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, CT_MAX_ENTRIES);
+    __type(key, struct ct_key);
+    __type(value, struct ct_entry);
+} conntrack SEC(".maps");
+
 static __always_inline void count(__u32 idx)
 {
     __u64 *v = bpf_map_lookup_elem(&stats, &idx);
@@ -60,6 +71,56 @@ static __always_inline int port_rule_drops(__u8 proto, __u16 dport)
     };
     __u32 *act = bpf_map_lookup_elem(&port_rules, &key);
     return act && *act == ACT_DROP;
+}
+
+// Record a packet in the connection table. Addresses/ports in network order.
+// Existing flow: update last-seen time and per-direction packet counter.
+// Unknown flow: create an entry only if this packet opens a connection
+// (is_new, i.e. a TCP SYN without ACK), so stray packets can't fill the table.
+static __always_inline void ct_track(__u8 proto, __u32 saddr, __u16 sport,
+                                     __u32 daddr, __u16 dport, int is_new)
+{
+    // Normalise: smaller (addr, port) endpoint goes in the "lo" slot. Any
+    // consistent total order works, so we compare the raw network-order
+    // values and skip the byte swaps.
+    __u8 src_is_lo = saddr < daddr || (saddr == daddr && sport <= dport);
+
+    struct ct_key key = {};                 // zeroes pad[] too
+    key.proto = proto;
+    if (src_is_lo) {
+        key.addr_lo = saddr; key.port_lo = sport;
+        key.addr_hi = daddr; key.port_hi = dport;
+    } else {
+        key.addr_lo = daddr; key.port_lo = dport;
+        key.addr_hi = saddr; key.port_hi = sport;
+    }
+
+    __u64 now = bpf_ktime_get_ns();
+    struct ct_entry *e = bpf_map_lookup_elem(&conntrack, &key);
+    if (e) {
+        // Plain store: if two CPUs race, either timestamp is fine.
+        e->last_seen_ns = now;
+        // Same side as the initiator -> original direction.
+        if (src_is_lo == e->orig_is_lo)
+            __sync_fetch_and_add(&e->pkts_orig, 1);
+        else
+            __sync_fetch_and_add(&e->pkts_reply, 1);
+        return;
+    }
+
+    if (!is_new)
+        return;
+
+    struct ct_entry new_e = {
+        .created_ns   = now,
+        .last_seen_ns = now,
+        .pkts_orig    = 1,
+        .orig_is_lo   = src_is_lo,
+    };
+    // BPF_NOEXIST: if another CPU inserted the same flow a moment ago
+    // (e.g. a retransmitted SYN), keep its entry rather than overwrite it.
+    if (!bpf_map_update_elem(&conntrack, &key, &new_e, BPF_NOEXIST))
+        count(STAT_CT_NEW);
 }
 
 SEC("xdp")
@@ -134,6 +195,9 @@ int xdp_fw(struct xdp_md *ctx)
             count(STAT_DROPPED);
             return XDP_DROP;
         }
+        // Only packets that survived the rules create/update state.
+        ct_track(IPPROTO_TCP, ip->saddr, tcp->source, ip->daddr, tcp->dest,
+                 tcp->syn && !tcp->ack);
         // Ports are big-endian too; convert only for printing.
         bpf_printk("tcp %pI4:%u -> %pI4:%u",
                    &ip->saddr, bpf_ntohs(tcp->source),

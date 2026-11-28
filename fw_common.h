@@ -15,6 +15,7 @@ enum stat_idx {
     STAT_MALFORMED,     // truncated / bogus headers (dropped)
     STAT_DROPPED,       // dropped by a rule
     STAT_FRAGMENT,      // non-first IP fragment (no L4 header to inspect)
+    STAT_CT_NEW,        // conntrack entries created
     STAT_MAX,
 };
 
@@ -40,5 +41,40 @@ struct port_key {
     __u8  pad;      // always 0
     __u16 dport;    // NETWORK byte order, as in the packet
 };
+
+// ---- Connection tracking (milestone 5) ----
+
+// Normalised flow key: the endpoint with the smaller (addr, port) is always
+// stored as "lo", so packets in BOTH directions build the same key and find
+// the same entry with a single lookup. Addresses/ports in network order.
+// 16 bytes, no hidden padding (explicit pad[3]).
+struct ct_key {
+    __u32 addr_lo;
+    __u32 addr_hi;
+    __u16 port_lo;
+    __u16 port_hi;
+    __u8  proto;
+    __u8  pad[3];   // always 0
+};
+
+// Per-connection state. "orig" = direction of the packet that created the
+// entry (the initiator -> responder); "reply" = the opposite direction.
+struct ct_entry {
+    __u64 created_ns;     // bpf_ktime_get_ns() = CLOCK_MONOTONIC
+    __u64 last_seen_ns;
+    __u64 pkts_orig;
+    __u64 pkts_reply;
+    __u8  orig_is_lo;     // 1 if the initiator is the (addr_lo, port_lo) side
+    __u8  pad[7];
+};
+
+#define CT_MAX_ENTRIES 65536
+
+// Fail the build (kernel AND user side) if a compiler ever inserts hidden
+// padding into a map key/value: both sides must agree byte for byte.
+_Static_assert(sizeof(struct lpm_v4_key) == 8,  "lpm_v4_key layout");
+_Static_assert(sizeof(struct port_key)   == 4,  "port_key layout");
+_Static_assert(sizeof(struct ct_key)     == 16, "ct_key layout");
+_Static_assert(sizeof(struct ct_entry)   == 40, "ct_entry layout");
 
 #endif

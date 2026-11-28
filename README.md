@@ -13,7 +13,7 @@ iptables and nftables.
 | 2 | Safe packet parsing (Ethernet → IPv4 → TCP/UDP) | Done except UDP |
 | 3 | Stateless rules in BPF maps | In progress (CIDR source + TCP port rules; UDP pending) |
 | 4 | User-space control CLI | In progress (load/unload/stats/add/list; del pending) |
-| 5 | Connection tracking | — |
+| 5 | Connection tracking | In progress (TCP flows recorded, observe only) |
 | 6 | SYN-flood mitigation + rate limiting | — |
 | 7 | Live web dashboard | — |
 | 8 | Attack demo | — |
@@ -47,7 +47,8 @@ sudo ./fw add src 10.0.0.2 pass        # except one host (/32)
 sudo ./fw add port tcp 22 drop         # block TCP to port 22
 sudo ./fw add src 0.0.0.0/0 drop       # default-deny (longer prefixes override)
 sudo ./fw list
-sudo ./fw stats   # non_ipv4 tcp udp icmp other_l4 malformed dropped fragment
+sudo ./fw stats   # non_ipv4 tcp udp icmp other_l4 malformed dropped fragment ct_new
+sudo ./fw ct      # tracked TCP connections
 ```
 
 ## Documentation
@@ -58,7 +59,8 @@ sudo ./fw stats   # non_ipv4 tcp udp icmp other_l4 malformed dropped fragment
 - Milestones: [1](docs/milestones/01-toolchain-and-packet-counter.md) ·
   [2](docs/milestones/02-packet-parsing.md) ·
   [3](docs/milestones/03-stateless-rules.md) ·
-  [4](docs/milestones/04-control-cli.md)
+  [4](docs/milestones/04-control-cli.md) ·
+  [5](docs/milestones/05-connection-tracking.md)
 
 ## Results
 
