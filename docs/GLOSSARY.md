@@ -159,6 +159,10 @@ code at load time for speed.
 **bpf_link** — A kernel object representing an attachment; detached
 automatically when its last reference (fd or pin) goes away.
 
+**Leak (counter leak)** — An increment whose matching decrement never
+happens, so the counter drifts upwards. LRU eviction causes these for the
+half-open counter; a time-based reset heals them.
+
 **LRU hash (`BPF_MAP_TYPE_LRU_HASH`)** — Hash map that evicts the least
 recently used entry when full, instead of failing the insert.
 
@@ -259,6 +263,10 @@ stateful also uses remembered connection state.
 
 **SYN flood** — A denial-of-service attack sending many TCP SYNs that are never
 completed, using up the target's memory for half-open connections.
+
+**Tail merging** — A compiler optimisation: when several code paths end
+with identical instructions, emit them once and jump there. Clang merges the
+`syn_limited` and `halfopen_limited` trace calls this way.
 
 **TCP state machine** — The sequence of states a TCP connection moves
 through (handshake, established, closing), driven by SYN/ACK/FIN/RST flags.

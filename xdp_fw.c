@@ -11,6 +11,7 @@
 //  - Weak-point fix: IPv6 dropped by default (`config` map, `fw set ipv6`).
 //  - Weak-point fix: optional loose pickup (`fw set pickup loose`).
 //  - Milestone 6, step 1: per-source SYN rate limit (GCRA, lock-free).
+//  - Milestone 6, step 2: per-source cap on half-open connections.
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/ip.h>
@@ -51,6 +52,15 @@ struct {
     __type(key, __u32);
     __type(value, __u64);
 } syn_rate SEC(".maps");
+
+// Per-source-IP count of half-open connections it initiated (inbound SYNs),
+// packed with the time of the last reservation: see HO_* in fw_common.h.
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, HALFOPEN_ENTRIES);
+    __type(key, __u32);
+    __type(value, __u64);
+} halfopen SEC(".maps");
 
 // Source-address rules, e.g. 10.0.0.0/24 -> DROP, 10.0.0.5/32 -> PASS.
 // A lookup returns the value of the LONGEST matching prefix.
@@ -159,6 +169,89 @@ static __always_inline __u32 ct_next_state(__u32 cur, int dir_orig, __u8 f)
     return s | fins;
 }
 
+// ---- Half-open accounting (milestone 6, step 2) ----
+
+enum ho_result {
+    HO_UNCOUNTED = 0,   // cap off (or limiter entry vanished): create, don't count
+    HO_RESERVED,        // slot taken: create the entry with CT_HO_COUNTED
+    HO_FULL,            // source at its cap: drop the SYN
+};
+
+// Try to take one half-open slot for `src`. One packed u64 (count + time of
+// last reservation) updated by compare-and-swap, as in syn_limited().
+static __always_inline int ho_reserve(__u32 src, __u64 now)
+{
+    __u32 max = cfg_get(CFG_HALFOPEN_MAX);
+    if (max == CFG_OFF)
+        return HO_UNCOUNTED;
+    if (max == 0)
+        max = HALFOPEN_DEFAULT;
+    __u32 units = (__u32)(now >> HO_UNIT_SHIFT);
+
+    __u64 *vp = bpf_map_lookup_elem(&halfopen, &src);
+    if (!vp) {
+        __u64 v = HO_PACK(units, 1);
+        if (!bpf_map_update_elem(&halfopen, &src, &v, BPF_NOEXIST))
+            return HO_RESERVED;
+        // Another CPU created it first: fall through to the CAS on theirs.
+        vp = bpf_map_lookup_elem(&halfopen, &src);
+        if (!vp)
+            return HO_UNCOUNTED;
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 3; i++) {
+        __u64 old = *(volatile __u64 *)vp;
+        __u32 n   = HO_COUNT(old);
+        // Self-healing: LRU eviction of conntrack entries has no callback,
+        // so a count can leak upwards. If this source hasn't reserved a slot
+        // for longer than the half-open timeout, every entry it was counted
+        // for has (almost certainly) expired: start from 0.
+        // SIGNED difference: another CPU may have stored a unit one step
+        // NEWER than our `units`; unsigned, -1 would wrap to ~4e9 and
+        // wrongly reset a live count. (Signed 32-bit also survives the
+        // counter's wrap-around, after ~146 years.)
+        if ((__s32)(units - HO_UNITS(old)) > HO_RESET_UNITS)
+            n = 0;
+        if (n >= max)
+            return HO_FULL;
+        if (__sync_val_compare_and_swap(vp, old, HO_PACK(units, n + 1)) == old)
+            return HO_RESERVED;
+    }
+    return HO_FULL;     // heavy contention on one source = flood: fail closed
+}
+
+// Give a slot back. Never goes below 0. Losing 3 CAS races leaks one slot,
+// which the self-reset in ho_reserve() eventually heals.
+static __always_inline void ho_release(__u32 src)
+{
+    __u64 *vp = bpf_map_lookup_elem(&halfopen, &src);
+    if (!vp)
+        return;             // evicted: nothing to give back
+    #pragma unroll
+    for (int i = 0; i < 3; i++) {
+        __u64 old = *(volatile __u64 *)vp;
+        __u32 n   = HO_COUNT(old);
+        if (n == 0)
+            return;
+        if (__sync_val_compare_and_swap(vp, old, HO_PACK(HO_UNITS(old), n - 1)) == old)
+            return;
+    }
+}
+
+static __always_inline int ct_is_halfopen(__u32 packed)
+{
+    __u32 s = packed & CT_STATE_MASK;
+    return s == CT_SYN_SENT || s == CT_SYN_RECV;
+}
+
+// ct_track() verdicts.
+enum ct_verdict {
+    CT_UNTRACKED = 0,   // belongs to no connection (caller drops on ingress)
+    CT_TRACKED,         // existing or newly created connection
+    CT_HALFOPEN_FULL,   // new SYN, but its source is at the half-open cap
+};
+
 // Record a packet in the connection table. Addresses/ports in network order.
 // Existing, live flow: update last-seen time, per-direction packet counter,
 // and TCP state. Expired flow: delete it and treat the packet as unknown.
@@ -167,10 +260,12 @@ static __always_inline __u32 ct_next_state(__u32 cur, int dir_orig, __u8 f)
 // mode (CFG_CT_LOOSE), a mid-stream packet (ACK, no SYN/RST) also creates
 // one: the connection is adopted as ESTABLISHED.
 //
-// Returns 1 if the packet belongs to a tracked connection (existing or just
-// created), 0 if it belongs to none -- the caller decides what that means.
+// `ingress`: 1 from XDP, 0 from TC egress. Only inbound SYNs (a remote
+// initiator) are counted against the half-open cap.
+// Returns an enum ct_verdict; the caller decides what each means.
 static __always_inline int ct_track(__u8 proto, __u32 saddr, __u16 sport,
-                                    __u32 daddr, __u16 dport, __u8 flags)
+                                    __u32 daddr, __u16 dport, __u8 flags,
+                                    int ingress)
 {
     // Normalise: smaller (addr, port) endpoint goes in the "lo" slot. Any
     // consistent total order works, so we compare the raw network-order
@@ -196,9 +291,16 @@ static __always_inline int ct_track(__u8 proto, __u32 saddr, __u16 sport,
         // would wrap to a huge value and wrongly expire a live connection.
         __u64 last = e->last_seen_ns;
         __u32 st   = *(volatile __u32 *)&e->state;
+        // The initiator's address, for half-open accounting.
+        __u32 initiator = e->orig_is_lo ? key.addr_lo : key.addr_hi;
         if (now > last && now - last > ct_timeout_s(st) * 1000000000ULL) {
-            bpf_map_delete_elem(&conntrack, &key);
-            count(STAT_CT_EXPIRED);
+            // Only the CPU whose delete succeeds counts and releases, so a
+            // race between two CPUs can't release the same slot twice.
+            if (!bpf_map_delete_elem(&conntrack, &key)) {
+                count(STAT_CT_EXPIRED);
+                if (st & CT_HO_COUNTED)
+                    ho_release(initiator);
+            }
             goto unknown;           // e is not used after this point
         }
 
@@ -220,12 +322,21 @@ static __always_inline int ct_track(__u8 proto, __u32 saddr, __u16 sport,
             // volatile: force a fresh load from the map on every attempt
             __u32 old = *(volatile __u32 *)&e->state;
             __u32 nxt = ct_next_state(old, dir_orig, flags);
+            // ct_next_state() knows nothing about CT_HO_COUNTED: carry it
+            // over while the entry is still half-open, drop it otherwise.
+            if ((old & CT_HO_COUNTED) && ct_is_halfopen(nxt))
+                nxt |= CT_HO_COUNTED;
             if (nxt == old)
                 break;                          // nothing to change
-            if (__sync_val_compare_and_swap(&e->state, old, nxt) == old)
-                break;                          // we won
+            if (__sync_val_compare_and_swap(&e->state, old, nxt) == old) {
+                // We won. If this transition left half-open, we (and only
+                // we) give the initiator's slot back.
+                if ((old & CT_HO_COUNTED) && !(nxt & CT_HO_COUNTED))
+                    ho_release(initiator);
+                break;
+            }
         }
-        return 1;
+        return CT_TRACKED;
     }
 
 unknown:;
@@ -234,6 +345,13 @@ unknown:;
     if ((flags & CT_TCP_SYN) && !(flags & CT_TCP_ACK)) {
         state = CT_SYN_SENT;                    // a new connection
         stat  = STAT_CT_NEW;
+        if (ingress) {
+            int r = ho_reserve(saddr, now);
+            if (r == HO_FULL)
+                return CT_HALFOPEN_FULL;
+            if (r == HO_RESERVED)
+                state |= CT_HO_COUNTED;
+        }
     } else if ((flags & CT_TCP_ACK) && !(flags & (CT_TCP_SYN | CT_TCP_RST)) &&
                cfg_get(CFG_CT_LOOSE)) {
         // Loose pickup: an ACK with no SYN/RST is mid-stream traffic of a
@@ -246,7 +364,7 @@ unknown:;
         state = ct_next_state(CT_ESTABLISHED, 1, flags);
         stat  = STAT_CT_ADOPTED;
     } else {
-        return 0;
+        return CT_UNTRACKED;
     }
 
     struct ct_entry new_e = {
@@ -260,9 +378,11 @@ unknown:;
     // (e.g. a retransmitted SYN), keep its entry rather than overwrite it.
     if (!bpf_map_update_elem(&conntrack, &key, &new_e, BPF_NOEXIST))
         count(stat);
+    else if (state & CT_HO_COUNTED)
+        ho_release(saddr);          // lost the insert race: slot not used
     // Even if the insert lost a race (another CPU created it first), the
     // connection is now tracked.
-    return 1;
+    return CT_TRACKED;
 }
 
 // Per-source SYN rate limit, GCRA (Generic Cell Rate Algorithm), which is
@@ -446,8 +566,16 @@ int xdp_fw(struct xdp_md *ctx)
         // Stateful policy: a TCP packet must belong to a known connection,
         // or be a SYN opening a new one. Anything else (stray ACK, unsolicited
         // SYN-ACK, RST/FIN for a connection that never existed) is dropped.
-        if (!ct_track(IPPROTO_TCP, ip->saddr, tcp->source, ip->daddr, tcp->dest,
-                      flags)) {
+        int ct = ct_track(IPPROTO_TCP, ip->saddr, tcp->source, ip->daddr,
+                          tcp->dest, flags, 1);
+        if (ct == CT_HALFOPEN_FULL) {
+            count(STAT_HALFOPEN_LIMITED);
+            DBG("halfopen_limited %pI4:%u -> %pI4:%u",
+                &ip->saddr, bpf_ntohs(tcp->source),
+                &ip->daddr, bpf_ntohs(tcp->dest));
+            return XDP_DROP;
+        }
+        if (ct == CT_UNTRACKED) {
             count(STAT_CT_INVALID);
             // flags: CT_TCP_* bits (1 SYN, 2 ACK, 4 FIN, 8 RST)
             DBG("ct_invalid %pI4:%u -> %pI4:%u flags=%x",
@@ -516,7 +644,7 @@ int tc_egress(struct __sk_buff *skb)
 
     // Observe only: egress never drops, so the verdict is ignored.
     (void)ct_track(IPPROTO_TCP, ip->saddr, tcp->source, ip->daddr, tcp->dest,
-                   tcp_flags_of(tcp));
+                   tcp_flags_of(tcp), 0);
     return TC_ACT_OK;   // continue normally
 }
 

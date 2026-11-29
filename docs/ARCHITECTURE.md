@@ -1,6 +1,6 @@
 # Architecture
 
-_Current as of milestone 6 step 1 (per-source SYN rate limit, tested; `sudo tests/run.sh` 113/113). Milestone 5 complete and tested. UDP parsing and `fw del` done and tested. For failures see [TROUBLESHOOTING.md](TROUBLESHOOTING.md)._
+_Current as of milestone 6 step 2 (per-source half-open cap). Milestone 5 complete and tested. UDP parsing and `fw del` done and tested. For failures see [TROUBLESHOOTING.md](TROUBLESHOOTING.md)._
 
 ## Components
 
@@ -76,6 +76,7 @@ flowchart TD
     P -- no --> SL{SYN w/o ACK and<br/>source over its rate?<br/>syn_rate GCRA}
     SL -- yes --> SLD[stats.syn_limited++<br/>XDP_DROP]
     SL -- no --> CT{ct_track: live entry,<br/>or new SYN?}
+    CT -- "new SYN, source at halfopen-max" --> HOD[stats.halfopen_limited++<br/>XDP_DROP]
     CT -- yes --> TP[update/create entry<br/>XDP_PASS]
     CT -- "no; loose pickup and ACK w/o SYN/RST" --> AD[adopt as ESTABLISHED<br/>stats.ct_adopted++<br/>XDP_PASS]
     CT -- no --> CI[stats.ct_invalid++<br/>XDP_DROP]
@@ -104,18 +105,19 @@ connection the host opens on egress is recognised when replies arrive at XDP.
 
 | Map | Type | Key | Value | Written by | Read by |
 |---|---|---|---|---|---|
-| `stats` | `ARRAY`, 14 entries (`STAT_MAX`) | `__u32` index (`enum stat_idx`) | `__u64` counter | XDP program (atomic add) | user space |
+| `stats` | `ARRAY`, 15 entries (`STAT_MAX`) | `__u32` index (`enum stat_idx`) | `__u64` counter | XDP program (atomic add) | user space |
 | `src_rules` | `LPM_TRIE`, ≤1024 entries, `BPF_F_NO_PREALLOC` | `{__u32 prefixlen (host order); __u32 addr (network order)}` | `__u32` action: 0 PASS, 1 DROP | user space | XDP program |
 | `port_rules` | `HASH`, ≤1024 entries | `{__u8 proto; __u8 pad=0; __u16 dport (network order)}` | `__u32` action | user space | XDP program |
-| `conntrack` | `LRU_HASH`, 65,536 entries | `ct_key` (16 B): normalised `{addr_lo, addr_hi, port_lo, port_hi, proto, pad[3]}`, network order | `ct_entry` (40 B): created/last-seen ns, packets per direction, packed `state` (TCP state + FIN bits, CAS-updated), `orig_is_lo` | XDP + TC programs | user space (`fw ct`) |
-| `config` | `ARRAY`, `CFG_MAX` (4) entries | `__u32` index (`enum cfg_idx`) | `__u32` setting. `CFG_IPV6_ALLOW`: 0 drop (default), 1 pass. `CFG_CT_LOOSE`: 0 strict (default), 1 loose. `CFG_SYN_RATE`: SYN/s per source, 0 = default 100, `0xFFFFFFFF` = off. `CFG_SYN_BURST`: 0 = default 200 | user space (`fw set`) | XDP + TC programs |
+| `conntrack` | `LRU_HASH`, 65,536 entries | `ct_key` (16 B): normalised `{addr_lo, addr_hi, port_lo, port_hi, proto, pad[3]}`, network order | `ct_entry` (40 B): created/last-seen ns, packets per direction, packed `state` (TCP state + FIN bits + `CT_HO_COUNTED`, CAS-updated), `orig_is_lo` | XDP + TC programs | user space (`fw ct`) |
+| `config` | `ARRAY`, `CFG_MAX` (5) entries | `__u32` index (`enum cfg_idx`) | `__u32` setting. `CFG_IPV6_ALLOW`: 0 drop (default), 1 pass. `CFG_CT_LOOSE`: 0 strict (default), 1 loose. `CFG_SYN_RATE`: SYN/s per source, 0 = default 100, `0xFFFFFFFF` = off. `CFG_SYN_BURST`: 0 = default 200. `CFG_HALFOPEN_MAX`: 0 = default 256, `0xFFFFFFFF` = off | user space (`fw set`) | XDP + TC programs |
+| `halfopen` | `LRU_HASH`, 65,536 entries | `__u32` initiator IPv4 (network order) | `__u64`: low 32 bits = half-open connections it holds, high 32 bits = time of last reservation (units of 2³⁰ ns); CAS-updated; count treated as 0 after ~32 s without reservations | XDP + TC (release happens on either hook) | (debugging: `bpftool map dump`) |
 | `syn_rate` | `LRU_HASH`, 65,536 entries | `__u32` source IPv4 (network order) | `__u64` GCRA theoretical arrival time (ns, `CLOCK_MONOTONIC`), CAS-updated | XDP program | (debugging: `bpftool map dump`) |
 
 `stats` indices: 0 non-IPv4, 1 TCP, 2 UDP, 3 ICMP, 4 other L4, 5 malformed,
 6 dropped, 7 non-first fragment, 8 conntrack entries created,
 9 TCP with no connection (dropped), 10 entries expired, 11 IPv6 dropped by
 policy, 12 connections adopted (loose pickup), 13 SYNs dropped by the
-per-source rate limit.
+per-source rate limit, 14 SYNs dropped by the per-source half-open cap.
 
 Every `config` setting is defined so that **0 is the safe value**: a fresh
 array map is zero-filled, so the firewall fails closed even if `fw` never
@@ -148,6 +150,12 @@ Changing it requires a reload.
   sustained (default 200 / 100/s); excess SYNs are dropped (`syn_limited`)
   before they can create conntrack state. GCRA, one CAS-updated timestamp per
   source.
+- **Half-open cap (inbound SYNs creating an entry):** a source may hold at
+  most `halfopen-max` connections in `SYN_SENT`/`SYN_RECV` (default 256);
+  further SYNs are dropped (`halfopen_limited`). A slot is released exactly
+  once, by the state CAS that leaves half-open (flag `CT_HO_COUNTED` in the
+  state word), or by the successful expiry delete; LRU-eviction leaks are
+  healed by a reset after ~32 s without reservations.
 - **Stateful policy (inbound TCP):** pass if the packet belongs to a live
   connection or is a SYN without ACK; otherwise drop (`ct_invalid`).
 - **Pickup:** strict by default (connections older than the current table
@@ -160,5 +168,5 @@ Changing it requires a reload.
 
 ## Not yet built
 
-SYN-flood step 2 (half-open cap) and step 3 (flood demo) (M6),
+SYN-flood step 3 (flood demo and measurements) (M6),
 dashboard (M7), attack demo (M8), benchmarks (M9).

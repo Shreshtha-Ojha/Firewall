@@ -117,7 +117,7 @@ reload() {   # reload [--debug] : fresh maps, default settings
 # close together, and a reused (src port -> dst port) 4-tuple hits an existing
 # conntrack entry instead of creating a new one (ct_new would be off).
 # Bases in use: 30000 (s5), 31000 (s8), 32000/32100 (s9), 33000 (s15),
-# 40000 -k (s6, s13: same tuple on purpose), 41000-44000 (s17).
+# 40000 -k (s6, s13: same tuple on purpose), 41000-44000 (s17), 46000-50000 (s18).
 hp() { "${NSX[@]}" hping3 "$@" >/dev/null 2>&1; }
 
 # ---------------------------------------------------------------------------
@@ -156,13 +156,14 @@ HOST_MAC=$(cat /sys/class/net/$IF/address)
 
 check "XDP program attached in generic mode" sh -c "ip link show $IF | grep -q xdpgeneric"
 check "TC egress filter attached"             sh -c "tc filter show dev $IF egress | grep -q tc_egress"
-for m in stats src_rules port_rules conntrack config syn_rate; do
+for m in stats src_rules port_rules conntrack config syn_rate halfopen; do
     check "map pinned: $m" test -e /sys/fs/bpf/xdp_fw/$m
 done
 check "default: ipv6 drop"     sh -c "$FW list | grep -Eq '^  ipv6 +drop'"
 check "default: pickup strict" sh -c "$FW list | grep -Eq '^  pickup +strict'"
 check "default: syn-rate 100/s"  sh -c "$FW list | grep -Eq '^  syn-rate +100 SYN/s per source \(default\)'"
 check "default: syn-burst 200"   sh -c "$FW list | grep -Eq '^  syn-burst +200 SYNs \(default\)'"
+check "default: halfopen-max 256" sh -c "$FW list | grep -Eq '^  halfopen-max +256 half-open per source \(default\)'"
 
 # ---------------------------------------------------------------------------
 section "2. ICMP and ARP pass"
@@ -381,10 +382,21 @@ expect ct_invalid = 0
 section "16. debug flag: tracing code removed unless --debug"
 # ---------------------------------------------------------------------------
 if command -v bpftool >/dev/null; then
+    # Expected number of trace calls = what the COMPILER emitted into the xdp
+    # section, not the number of DBG() sites: clang may merge identical
+    # tails (syn_limited and halfopen_limited both print the same four
+    # fields and then drop, so they share ONE call with two possible format
+    # strings). Helper 177 = 0xb1 = bpf_trace_vprintk.
+    ntrace() { bpftool prog dump xlated name xdp_fw | grep -c trace_vprintk; }
+    want=$(llvm-objdump -d --mcpu=v3 --section=xdp xdp_fw.o 2>/dev/null | grep -c 'call 0xb1')
     reload
-    check "no --debug: 0 trace calls in the loaded program" sh -c "[ \$(bpftool prog dump xlated name xdp_fw | grep -c trace_vprintk) -eq 0 ]"
+    check "no --debug: 0 trace calls in the loaded program" test "$(ntrace)" -eq 0
     reload --debug
-    check "--debug: 3 trace calls (tcp, ct_invalid, syn_limited)" sh -c "[ \$(bpftool prog dump xlated name xdp_fw | grep -c trace_vprintk) -eq 3 ]"
+    if ((want > 0)); then
+        check "--debug: all $want trace calls the compiler emitted are kept" test "$(ntrace)" -eq "$want"
+    else
+        check "--debug: trace calls present (llvm-objdump unavailable)" test "$(ntrace)" -ge 1
+    fi
     reload
 else
     skip "bpftool not in root's PATH"
@@ -432,6 +444,59 @@ check_exit "syn-rate 2000000 rejected" 2 "$FW" set syn-rate 2000000
 check_exit "syn-burst off rejected"  2 "$FW" set syn-burst off
 check "set syn-rate default"  "$FW" set syn-rate default
 check "set syn-burst default" "$FW" set syn-burst default
+
+# ---------------------------------------------------------------------------
+section "18. per-source half-open cap"
+# ---------------------------------------------------------------------------
+# Spoofed sources (10.0.0.4, .5, .6) don't exist: the host's RST/SYN-ACK to
+# them waits for an ARP reply that never comes, so it never reaches TC
+# egress and the entries stay SYN_SENT (half-open), as in a spoofed flood.
+reload                                     # clean halfopen map, defaults
+check "set halfopen-max 5" "$FW" set halfopen-max 5
+begin
+hp -S -c 10 -i u1000 -a 10.0.0.4 -s 46000 -p 9002 10.0.0.1
+finish
+expect ct_new = 5
+expect halfopen_limited = 5
+expect syn_limited = 0
+check "fw ct: 5 SYN_SENT entries from 10.0.0.4" \
+    sh -c "[ \$($FW ct | grep -cE '10\.0\.0\.4:[0-9]+ +-> .*SYN_SENT') -eq 5 ]"
+
+begin
+hp -S -c 1 -a 10.0.0.5 -s 47000 -p 9002 10.0.0.1   # another source: own cap
+finish
+expect ct_new = 1
+expect halfopen_limited = 0
+
+# Slots are given back when the connection stops being half-open.
+check "set halfopen-max 1" "$FW" set halfopen-max 1
+begin                                      # via RST: closed port, real source
+hp -S -c 3 -i u100000 -s 48000 -p 9002 10.0.0.1
+finish
+expect ct_new = 3
+expect halfopen_limited = 0
+
+begin                                      # via ESTABLISHED: real handshakes
+spawn timeout 6 nc -lk 9000 >"$TMP/ho.txt"; L=$LAST_PID
+sleep 0.3
+for i in 1 2 3; do
+    "${NSX[@]}" timeout 3 sh -c "echo hi$i | nc -N 10.0.0.1 9000" >/dev/null 2>&1
+done
+kill "$L" 2>/dev/null; wait "$L" 2>/dev/null
+finish
+check "3 sequential connections with halfopen-max 1" \
+    sh -c "[ \$(grep -c '^hi[123]\$' $TMP/ho.txt) -eq 3 ]"
+expect ct_new = 3
+expect halfopen_limited = 0
+
+check "set halfopen-max off" "$FW" set halfopen-max off
+begin
+hp -S -c 10 -i u1000 -a 10.0.0.6 -s 49000 -p 9002 10.0.0.1
+finish
+expect ct_new = 10
+expect halfopen_limited = 0
+check_exit "halfopen-max 0 rejected" 2 "$FW" set halfopen-max 0
+check "set halfopen-max default" "$FW" set halfopen-max default
 
 # ---------------------------------------------------------------------------
 printf '\n%s%d passed, %d failed, %d skipped%s  (%ds)\n' \

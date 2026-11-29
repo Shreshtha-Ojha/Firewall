@@ -14,6 +14,7 @@
 //   fw set pickup <strict|loose>          conntrack pickup (default strict), runtime
 //   fw set syn-rate <N|default|off>       per-source SYN/s limit (default 100)
 //   fw set syn-burst <N|default>          per-source SYN burst (default 200)
+//   fw set halfopen-max <N|default|off>   half-open conns per source (default 256)
 //   fw list
 //   fw conntrack                          (alias: fw ct)
 //
@@ -45,7 +46,7 @@
 
 // Every map the program defines, by name. Used for pinning and cleanup.
 static const char *const map_names[] = { "stats", "src_rules", "port_rules", "conntrack",
-                                          "config", "syn_rate" };
+                                          "config", "syn_rate", "halfopen" };
 #define N_MAPS (sizeof(map_names) / sizeof(map_names[0]))
 
 static const char *const stat_names[STAT_MAX] = {
@@ -63,6 +64,7 @@ static const char *const stat_names[STAT_MAX] = {
     [STAT_IPV6_DROPPED] = "ipv6_dropped",
     [STAT_CT_ADOPTED]   = "ct_adopted",
     [STAT_SYN_LIMITED]  = "syn_limited",
+    [STAT_HALFOPEN_LIMITED] = "halfopen_limited",
 };
 
 static void pin_path(char *buf, size_t n, const char *map)
@@ -290,7 +292,7 @@ static int cmd_stats(void)
             close(fd);
             return 1;
         }
-        printf("%-13s %llu\n", stat_names[i], (unsigned long long)val);
+        printf("%-17s %llu\n", stat_names[i], (unsigned long long)val);
     }
     close(fd);
     return 0;
@@ -570,6 +572,8 @@ static const struct setting settings[] = {
       .max = SYN_RATE_MAX,  .allow_off = 1, .unit = " SYN/s per source" },
     { "syn-burst", CFG_SYN_BURST, .numeric = 1, .def = SYN_BURST_DEFAULT,
       .max = SYN_BURST_MAX, .allow_off = 0, .unit = " SYNs" },
+    { "halfopen-max", CFG_HALFOPEN_MAX, .numeric = 1, .def = HALFOPEN_DEFAULT,
+      .max = HALFOPEN_MAX, .allow_off = 1, .unit = " half-open per source" },
 };
 #define N_SETTINGS (sizeof(settings) / sizeof(settings[0]))
 
@@ -616,8 +620,9 @@ static void set_usage(void)
     fprintf(stderr, "usage: fw set ipv6 <drop|pass>\n"
                     "       fw set pickup <strict|loose>\n"
                     "       fw set syn-rate <1-%u|default|off>\n"
-                    "       fw set syn-burst <1-%u|default>\n",
-            SYN_RATE_MAX, SYN_BURST_MAX);
+                    "       fw set syn-burst <1-%u|default>\n"
+                    "       fw set halfopen-max <1-%u|default|off>\n",
+            SYN_RATE_MAX, SYN_BURST_MAX, HALFOPEN_MAX);
 }
 
 // fw set <name> <value>
@@ -667,7 +672,7 @@ static int list_settings(void)
         }
         char txt[64];
         fmt_setting(st, val, txt, sizeof(txt));
-        printf("  %-9s %s\n", st->name, txt);
+        printf("  %-12s %s\n", st->name, txt);
     }
     close(fd);
     return rc;
@@ -772,9 +777,10 @@ static void usage(const char *prog)
             "  %s set pickup <strict|loose>\n"
             "  %s set syn-rate <N|default|off>\n"
             "  %s set syn-burst <N|default>\n"
+            "  %s set halfopen-max <N|default|off>\n"
             "  %s list\n"
             "  %s conntrack | ct\n",
-            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv)

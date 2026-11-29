@@ -21,6 +21,7 @@ enum stat_idx {
     STAT_IPV6_DROPPED,  // IPv6 frames dropped by the IPv6 policy (default: drop)
     STAT_CT_ADOPTED,    // mid-stream connections adopted in loose pickup mode
     STAT_SYN_LIMITED,   // new-connection SYNs dropped by the per-source rate limit
+    STAT_HALFOPEN_LIMITED, // SYNs dropped: source already holds halfopen-max half-open conns
     STAT_MAX,
 };
 
@@ -32,6 +33,7 @@ enum cfg_idx {
     CFG_CT_LOOSE,       // 0 = strict pickup (default), 1 = adopt mid-stream TCP
     CFG_SYN_RATE,       // SYNs per second per source; 0 = default, CFG_OFF = no limit
     CFG_SYN_BURST,      // SYNs a source may send back-to-back; 0 = default
+    CFG_HALFOPEN_MAX,   // half-open connections per source; 0 = default, CFG_OFF = no cap
     CFG_MAX,
 };
 
@@ -45,6 +47,20 @@ enum cfg_idx {
 
 // Per-source SYN limiter entries (LRU: spoofed sources can't exhaust it).
 #define SYN_RATE_ENTRIES   65536
+
+#define HALFOPEN_DEFAULT   256      // half-open connections per source IP
+#define HALFOPEN_MAX       1000000
+#define HALFOPEN_ENTRIES   65536
+
+// `halfopen` map value: count in the low 32 bits, time of the last
+// successful reservation in the high 32 bits, in units of 2^30 ns (~1.07 s).
+// A count untouched for HO_RESET_UNITS (~32 s, longer than the 30 s
+// half-open timeout) is treated as 0: see ho_reserve() in xdp_fw.c.
+#define HO_COUNT(v)        ((__u32)(v))
+#define HO_UNITS(v)        ((__u32)((v) >> 32))
+#define HO_PACK(units, n)  (((__u64)(units) << 32) | (__u32)(n))
+#define HO_UNIT_SHIFT      30
+#define HO_RESET_UNITS     30
 
 // Values stored in the rule maps.
 enum action {
@@ -100,6 +116,10 @@ enum ct_state {
 #define CT_STATE_MASK   0x00ffu
 #define CT_FIN_ORIG     0x0100u
 #define CT_FIN_REPLY    0x0200u
+// Set while a half-open entry is counted in its initiator's `halfopen`
+// counter; cleared (and the counter decremented) by the CAS that moves the
+// entry out of SYN_SENT/SYN_RECV, so the decrement happens exactly once.
+#define CT_HO_COUNTED   0x0400u
 
 // TCP flags in the compact form passed to the state machine.
 #define CT_TCP_SYN  0x01

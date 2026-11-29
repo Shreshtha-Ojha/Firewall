@@ -3,7 +3,9 @@
 **Status:** in progress.
 - **Step 1: per-source SYN rate limit (GCRA, lock-free)**: done, tested
   2026-11-29 (`tests/run.sh` section 17; full suite 113/113).
-- Step 2: per-source cap on half-open connections: not started.
+- **Step 2: per-source cap on half-open connections**: done, tested
+  2026-11-29 (`tests/run.sh` section 18; first run 132/133 because of a
+  wrong test assumption, fixed; rerun 133/133).
 - Step 3: flood demo and measurements (`hping3 --flood`): not started.
 
 ---
@@ -303,3 +305,280 @@ sudo bpftool map dump pinned /sys/fs/bpf/xdp_fw/syn_rate
 
 11. **Why is `(__u64)(burst - 1) * T` cast before multiplying?** To compute
     in 64 bits; a 32-bit product could overflow.
+
+---
+
+## Step 2: per-source cap on half-open connections
+
+### Goal
+Step 1 limits how **fast** a source may open connections. A patient attacker
+can stay under that rate and still build up a large number of half-open
+connections over time: at 100 SYN/s with a 30 s half-open timeout, one
+source can hold ~3,000 half-open entries. This step limits how **many**
+half-open connections each source may hold at once.
+
+```bash
+sudo ./fw set halfopen-max 256     # per source IP (default 256; off = no cap)
+sudo ./fw stats | grep halfopen_limited
+```
+A SYN from a source that already holds `halfopen-max` half-open connections
+is dropped (`halfopen_limited`). As soon as one of them completes its
+handshake, is reset, or expires, the source gets that slot back.
+
+### Concepts
+
+**Half-open, precisely.** For this firewall a connection is half-open while
+its conntrack entry is in `SYN_SENT` (SYN seen) or `SYN_RECV` (SYN-ACK seen,
+final ACK not yet). It stops being half-open when it becomes `ESTABLISHED`,
+or `CLOSED` (RST), or when the entry is deleted.
+
+**Counting a quantity that goes down as well as up.** A rate limiter only
+counts events. A cap on "currently open" needs a counter that is
+**incremented** when a half-open entry appears and **decremented** when it
+disappears, and every decrement must match exactly one increment.
+Otherwise the counter drifts: too high and a source is blocked for nothing,
+too low and the cap stops working. Three things make this hard here:
+
+1. **Concurrency.** XDP and TC on different CPUs may process packets of the
+   same connection at the same moment (for example the client's final ACK and
+   the host's first data packet). Both see "this entry just left half-open".
+   Only one may decrement.
+2. **Lazy expiry.** Entries are deleted by whichever CPU next touches an
+   expired one; two CPUs can try at once.
+3. **LRU eviction is silent.** When the conntrack table is full, the kernel
+   evicts the least-recently-used entry with **no callback** to the program.
+   An evicted half-open entry's increment is never undone: a **leak**.
+
+**Solution part 1: the "counted" bit inside the state word.** A half-open
+entry that was counted gets a flag, `CT_HO_COUNTED` (`0x0400`), in its packed
+`state`. That word is only ever changed by compare-and-swap (milestone 5,
+step 3). The CAS that moves the state out of half-open also clears the bit.
+A CAS succeeds for exactly one CPU, so exactly one CPU sees
+"old had the bit, new doesn't" and decrements. The flag and the state can't
+disagree, because they change in the same atomic operation.
+
+The bit also handles port reuse: when a fresh SYN reopens a `CLOSED` entry
+(back to `SYN_SENT`), it is **not** counted (no bit), so nothing can
+decrement it later. (It could be counted; leaving it out keeps the
+invariant "bit set ⇔ one reserved slot" trivially true.)
+
+**Solution part 2: release on delete only if *your* delete worked.** On lazy
+expiry, `bpf_map_delete_elem` succeeds for one CPU and returns `-ENOENT` for
+any other. Only the successful one decrements.
+
+**Solution part 3: self-healing for leaks.** Eviction leaks can't be
+prevented, so they're made harmless. The per-source value packs the count
+**and the time of the last successful reservation** into one `u64`:
+```
+ 63            32 31             0
++----------------+----------------+
+| last reserve   |   count        |
+| (units ~1.07s) |                |
++----------------+----------------+
+```
+If a source hasn't reserved a slot for more than ~32 s (longer than the 30 s
+half-open timeout), every entry it was counted for has expired or been
+evicted, so its count is treated as 0. A leak can therefore never block a
+source for longer than ~32 s after it stops trying.
+
+**The trade-off of the reset.** It isn't exact. A `SYN_RECV` entry can stay
+alive longer than 30 s if the host keeps retransmitting its SYN-ACK (each
+retransmission refreshes `last_seen`). If the source then goes quiet for 32 s,
+its count resets while such an entry still exists, and the later release
+would push the count below the true value (it's clamped at 0). The error
+always goes towards **allowing** a few extra half-open connections, never
+towards blocking a legitimate source, and only after the source paused.
+
+**Why only inbound SYNs count.** The cap protects the host from remote
+initiators. Connections the host itself opens (SYN seen by TC egress) are
+never counted, so a busy client on this host can't hit its own cap.
+
+**Time without division.** `now >> 30` turns nanoseconds into units of
+2³⁰ ns ≈ 1.074 s with a shift (cheap) instead of a division. 32 bits of such
+units last ~146 years before wrapping, and the code compares with a
+*signed* difference, which is correct across a wrap anyway.
+
+### Files changed
+
+| File | Change | Why |
+|---|---|---|
+| `fw_common.h` | `STAT_HALFOPEN_LIMITED`; `CFG_HALFOPEN_MAX`; `HALFOPEN_*` constants; `HO_COUNT/HO_UNITS/HO_PACK` packing macros, `HO_UNIT_SHIFT`, `HO_RESET_UNITS`; `CT_HO_COUNTED` state bit | Counter, setting, shared layout |
+| `xdp_fw.c` | `halfopen` LRU map; `ho_reserve()` / `ho_release()` (CAS on the packed u64); `ct_is_halfopen()`; `ct_track()` gains an `ingress` argument and returns `enum ct_verdict` (`CT_UNTRACKED`, `CT_TRACKED`, `CT_HALFOPEN_FULL`); counted bit carried/cleared in the state CAS loop; release on transition, on successful expiry delete, and on a lost insert race; XDP drops `CT_HALFOPEN_FULL` | The cap |
+| `xdp_fw.c` (behaviour change) | `ct_expired` is now counted only when this CPU's delete succeeded | Same "exactly once" rule as the release |
+| `fw.c` | `halfopen` pinned; `halfopen-max` setting row; `halfopen_limited` stat name; wider stats/settings columns | Control and display |
+| `tests/run.sh` | Section 18; section 1 checks the new pin and default; section 16 counts the compiler's trace calls instead of hard-coding them | Regression test |
+
+### Code walkthrough
+
+```c
+if ((flags & CT_TCP_SYN) && !(flags & CT_TCP_ACK)) {
+    state = CT_SYN_SENT;
+    if (ingress) {
+        int r = ho_reserve(saddr, now);
+        if (r == HO_FULL)     return CT_HALFOPEN_FULL;
+        if (r == HO_RESERVED) state |= CT_HO_COUNTED;
+    }
+}
+...
+if (!bpf_map_update_elem(&conntrack, &key, &new_e, BPF_NOEXIST))
+    count(stat);
+else if (state & CT_HO_COUNTED)
+    ho_release(saddr);
+```
+Reserve first, then insert. Reserve-then-insert makes the cap check and the
+increment one atomic step (inside `ho_reserve`'s CAS), so two CPUs can't both
+see "4 of 5 used" and both create a fifth. If the insert then fails because
+another CPU created the same flow first, our slot wasn't used and is given
+back.
+
+```c
+for (int i = 0; i < 3; i++) {
+    __u64 old = *(volatile __u64 *)vp;
+    __u32 n   = HO_COUNT(old);
+    if ((__s32)(units - HO_UNITS(old)) > HO_RESET_UNITS)
+        n = 0;
+    if (n >= max)
+        return HO_FULL;
+    if (__sync_val_compare_and_swap(vp, old, HO_PACK(units, n + 1)) == old)
+        return HO_RESERVED;
+}
+return HO_FULL;
+```
+- The **signed** difference matters: another CPU may already have stored a
+  unit one step *newer* than ours. As unsigned, `units − newer` = `−1` =
+  4,294,967,295 > 30 and the count would be wrongly reset (caught while
+  writing this, before the first test run; same class of bug as the
+  `now > last` guard in conntrack expiry).
+- A full source doesn't update the timestamp, so it isn't kept "fresh" by
+  its own rejected SYNs: after ~32 s it gets a new allowance. Its old entries
+  have expired by then anyway (30 s).
+
+```c
+__u32 nxt = ct_next_state(old, dir_orig, flags);
+if ((old & CT_HO_COUNTED) && ct_is_halfopen(nxt))
+    nxt |= CT_HO_COUNTED;
+if (nxt == old) break;
+if (__sync_val_compare_and_swap(&e->state, old, nxt) == old) {
+    if ((old & CT_HO_COUNTED) && !(nxt & CT_HO_COUNTED))
+        ho_release(initiator);
+    break;
+}
+```
+`ct_next_state()` stays a pure function of TCP state and knows nothing about
+accounting. The loop carries the bit while the new state is still half-open
+(`SYN_SENT → SYN_RECV`) and drops it otherwise. The release happens only in
+the branch where **our** CAS won.
+
+```c
+__u32 initiator = e->orig_is_lo ? key.addr_lo : key.addr_hi;
+...
+if (!bpf_map_delete_elem(&conntrack, &key)) {
+    count(STAT_CT_EXPIRED);
+    if (st & CT_HO_COUNTED)
+        ho_release(initiator);
+}
+```
+The counter is keyed by the **initiator** (the remote source that sent the
+SYN), recovered from the normalised key with `orig_is_lo`. It's read
+before the delete: after a delete, the memory behind `e` may be reused.
+
+### Design decisions
+
+| Decision | Alternative | Why |
+|---|---|---|
+| Counted bit in the CAS-updated state word | Separate `counted` byte in `ct_entry` | A separate byte can't be cleared atomically together with the state change: two CPUs could both release |
+| Reserve, then insert, release on insert failure | Insert, then increment | Check + increment must be one atomic step, or the cap can be overshot under concurrency |
+| Self-reset after ~32 s without reservations | Exact accounting only; user-space GC | LRU eviction has no hook, so leaks are unavoidable; the reset bounds their effect with no extra component |
+| Only ingress SYNs counted | Count every half-open entry | The cap protects against remote initiators; the host's own connections shouldn't be limited |
+| Reopened CLOSED entries (port reuse) not counted | Count them too | Keeps "bit ⇔ one reserved slot" simple; reuse is rare |
+| Default 256 per source | Lower (e.g. 32) | Browsers/NATs open bursts of connections; 256 concurrent handshakes from one address is already abnormal |
+| Cap check after the SYN rate limit | Before | Rate-limited SYNs never reach conntrack, so they never use a slot |
+| `ct_expired` only on a successful delete | Count every attempt | The counter now means "entries actually removed"; matches the release rule |
+
+### Problems hit
+- While writing `ho_reserve()`: the first version compared the time units
+  **unsigned**. A concurrent CPU storing a newer unit would have made the
+  difference wrap to ~4·10⁹ and reset a live count. Caught in review before
+  testing; changed to a signed difference.
+- **First test run: 132/133.** All of section 18 passed. Section 16 failed:
+  `--debug: 4 trace calls`. The object file had only **3** calls to
+  `bpf_trace_vprintk` (helper 177, `call 0xb1` in
+  `llvm-objdump -d --mcpu=v3 --section=xdp xdp_fw.o`). Dumping `.rodata`
+  showed four format strings, and the call sites loaded `r1` with offsets
+  `0x6b` (`tcp ...`), `0x44` (`ct_invalid ...`) and `0x20`
+  (`halfopen_limited ...`). The `syn_limited` path (string at `0x1`) jumps
+  into the **same** call. Cause: clang's **tail merging**. Both drop paths
+  end with the same instructions (same four packet fields, trace call,
+  `return XDP_DROP`), so the optimiser emits that tail once and only the
+  format pointer differs. Both messages still print correctly.
+  The test's assumption "one call per `DBG()` site" was wrong. Fix: the
+  test now asks the object file how many calls the compiler emitted and
+  checks that the loaded program with `--debug` has exactly that many (and
+  0 without). That's the property we actually care about: the verifier keeps
+  all tracing code when on and removes all of it when off.
+- Second run, after the fix: **133/133 passed**.
+
+### How to test it (run 2026-11-29: 133/133 passed)
+Automated: `sudo tests/run.sh`, section 18:
+- cap 5; 10 SYNs from spoofed 10.0.0.4 (the host's RST can't be delivered:
+  nobody answers ARP for .4, so the reply never reaches TC and the entries
+  stay `SYN_SENT`) → `ct_new +5`, `halfopen_limited +5`, 5 `SYN_SENT`
+  entries in `fw ct`;
+- one SYN from spoofed 10.0.0.5 → allowed (own counter);
+- cap 1; 3 SYNs from real 10.0.0.2 to a closed port, 100 ms apart → all 3
+  allowed: each host RST closes the entry and **releases** its slot;
+- cap 1; 3 real `nc` connections in a row → all deliver data: each completed
+  handshake **releases** its slot;
+- `halfopen-max off` → 10 spoofed SYNs all allowed; `halfopen-max 0` → exit 2.
+
+By hand, the self-reset (slow, ~35 s):
+```bash
+sudo ./fw load veth0 && sudo ./fw set halfopen-max 2
+sudo ip netns exec test hping3 -S -c 3 -a 10.0.0.4 -s 46000 -p 9002 10.0.0.1
+sudo ./fw stats | grep halfopen_limited      # 1
+sleep 35                                     # > half-open timeout and reset window
+sudo ip netns exec test hping3 -S -c 2 -a 10.0.0.4 -s 46100 -p 9002 10.0.0.1
+sudo ./fw stats | grep -E 'ct_new|halfopen'  # 2 more created: count reset
+```
+
+### Viva / interview questions
+
+1. **Why isn't a rate limit enough against SYN floods?** A source under the
+   rate still accumulates half-open connections over the timeout window
+   (rate × timeout); a cap bounds the total.
+
+2. **What makes a counter of "currently open" things hard in BPF?**
+   Decrements must match increments exactly, under concurrency, with lazy
+   deletion and silent LRU eviction.
+
+3. **How do you guarantee exactly one decrement per counted connection?**
+   Put a "counted" bit in the same word as the state; only the CPU whose CAS
+   clears it decrements.
+
+4. **Why reserve the slot before inserting the conntrack entry?** So that
+   checking the cap and incrementing are one atomic operation; otherwise
+   concurrent SYNs can overshoot the cap.
+
+5. **What happens when an LRU map evicts a counted entry?** Nothing is told;
+   the count leaks. The self-reset after ~32 s of no reservations bounds it.
+
+6. **In which direction does the self-reset err, and why is that
+   acceptable?** Towards allowing (undercounting), and only after the source
+   paused longer than the half-open timeout.
+
+7. **Why compare the time units with a signed difference?** Another CPU may
+   store a newer value; unsigned subtraction would wrap and wrongly reset.
+
+8. **Why are connections opened by the host not counted?** The cap protects
+   against remote initiators; outbound connections are the host's own.
+
+9. **How can you test half-open behaviour on a veth pair, where the peer's
+   kernel would RST unexpected SYN-ACKs?** Spoof a source address nobody
+   answers ARP for: the host's replies never leave, so entries stay
+   half-open.
+
+10. **The test expected 4 trace calls but found 3. What happened?** Clang
+    merged two identical code tails into one call (tail merging); the
+    format-string pointer differs per path. Tests should check properties
+    (all trace code kept/removed), not compiler output shapes.
+

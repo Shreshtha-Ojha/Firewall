@@ -49,3 +49,7 @@
 | 2026-11-29 | SYN limit applies to SYN-without-ACK on ingress, after rules and before conntrack; dropped SYNs don't advance the TAT | Limited SYNs never create state; rule-dropped SYNs don't use tokens; behaviour is exactly "rate r" |
 | 2026-11-29 | Numeric settings in `fw set`: 1..max, `default` (stored 0), `off` (`0xFFFFFFFF`); literal 0 rejected | Keeps "stored 0 = safe default" for numbers; avoids 0 meaning two things |
 | 2026-11-29 | Every hping3 call in `tests/run.sh` uses an explicit, distinct source-port base | hping3's per-run base port can repeat; reused 4-tuples hit existing conntrack entries and made `ct_new` assertions flaky |
+| 2026-11-29 | Per-source half-open cap (`halfopen-max`, default 256) counted in a `halfopen` LRU map; slot released exactly once via a `CT_HO_COUNTED` bit in the CAS-updated state word, or by the successful expiry delete | Bounds rate × timeout accumulation; the state CAS is the only place that can decide "left half-open" atomically |
+| 2026-11-29 | Self-reset of a source's half-open count after ~32 s without reservations | LRU eviction has no callback, so leaks are unavoidable; the reset bounds them, erring towards allowing |
+| 2026-11-29 | `ct_expired` counted only when this CPU's delete succeeds | Same exactly-once rule as the release |
+| 2026-11-29 | Debug test expects the trace-call count from the compiled object, not the number of `DBG()` sites | Clang tail-merges identical trace paths |

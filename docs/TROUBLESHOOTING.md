@@ -1,6 +1,6 @@
 # Troubleshooting and debugging guide
 
-_Current as of milestone 6 step 1 (per-source SYN rate limit).
+_Current as of milestone 6 step 2 (per-source half-open cap).
 **First thing to run when something seems broken: `sudo tests/run.sh`.** It
 checks every path below and prints the counters that moved when a check
 fails (see section 10). Update this file whenever a new error
@@ -91,6 +91,7 @@ flowchart TD
     TR -- no --> SL{SYN w/o ACK and source<br/>over syn-rate / syn-burst?}
     SL -- yes --> SLD[DROP<br/>syn_limited++]
     SL -- no --> CT{ct_track:<br/>live entry, or SYN without ACK?}
+    CT -- new SYN, source holds<br/>halfopen-max half-open --> HOD[DROP<br/>halfopen_limited++]
     CT -- no, but loose pickup<br/>and ACK w/o SYN/RST --> AD[PASS, adopted<br/>ct_adopted++]
     CT -- no --> X[DROP<br/>ct_invalid++]
     CT -- yes --> TP[PASS]
@@ -101,7 +102,7 @@ Notes that matter when debugging:
   a port rule or by conntrack is counted in `tcp` *and* in `dropped` /
   `ct_invalid`. A packet dropped by a **source** rule is counted only in
   `dropped`: it never reaches the protocol switch.
-- **Total drops = `dropped` + `malformed` + `ct_invalid` + `ipv6_dropped` + `syn_limited`.**
+- **Total drops = `dropped` + `malformed` + `ct_invalid` + `ipv6_dropped` + `syn_limited` + `halfopen_limited`.**
 - **Outbound** packets (the host sending) are never dropped. `tc_egress` only
   records them in `conntrack`. If something the host *sends* disappears,
   the firewall is not the cause.
@@ -130,8 +131,9 @@ until `fw unload` (which deletes the map).
 | `fragment` | Non-first IP fragment (passed, no L4 check) | Large UDP datagrams (> MTU) get fragmented; normal |
 | `ct_new` | A conntrack entry was created (XDP or TC) | One per connection. Climbing fast with few real connections = SYN flood (milestone 6) |
 | `ct_invalid` | Inbound TCP with no live entry and not a bare SYN | See [6.2](#62-tcp-connections-hang-or-get-reset-ct_invalid-rises) |
-| `ct_expired` | A lookup found an entry idle past its timeout (deleted) | Normal over time. High right after long idle periods |
+| `ct_expired` | An entry idle past its timeout was deleted by this lookup (counted only when the delete succeeded) | Normal over time. High right after long idle periods |
 | `syn_limited` | A new-connection SYN exceeded its source's rate (`syn-rate`, `syn-burst`) | Under attack: working as intended. Otherwise a legitimate client opening many connections (load test, crawler, many users behind one NAT address): see 6.9 |
+| `halfopen_limited` | A new-connection SYN from a source already holding `halfopen-max` half-open connections | Under a (slow) SYN flood: working. Otherwise see 6.10 |
 | `ct_adopted` | Loose pickup created an entry from a mid-stream ACK | Only moves after `fw set pickup loose`. Rising steadily while loose = ACK-scan probes are getting in; switch back to `strict` |
 | `ipv6_dropped` | IPv6 frame dropped by the IPv6 policy (default drop) | Expected: the kernel sends IPv6 neighbour/router discovery by itself. If IPv6 *should* work, `fw set ipv6 pass` |
 
@@ -356,6 +358,22 @@ The per-source SYN limit (default 100 SYN/s, burst 200) dropped them.
   2 s, 4 s ... So under a moderate limit, connections are *delayed* rather
   than refused.
 
+### 6.10 A source is refused new connections, `halfopen_limited` rises
+That source holds `halfopen-max` (default 256) connections that never
+completed their handshake.
+- Check: `sudo ./fw ct | grep -c '<source-ip>:.*SYN_'` shows its half-open
+  entries; `sudo bpftool map dump pinned /sys/fs/bpf/xdp_fw/halfopen` shows
+  the counter (low 32 bits of the value; key printed as a little-endian
+  number, 10.0.0.2 = `33554442`).
+- **Count much higher than `fw ct` shows?** The counter leaked: half-open
+  entries were evicted by the LRU (table full) or a release lost 3 CAS races.
+  It heals by itself ~32 s after the source stops sending new SYNs. If it
+  doesn't, a release path is broken: test with `tests/run.sh` section 18
+  (cap 1 + sequential connections fails if releases don't happen).
+- **Legitimate cause:** a client whose SYN-ACKs don't come back to it (an
+  asymmetric route), or a large NAT. Raise `halfopen-max` or set it `off`.
+- Note: the host's own outgoing connections are never counted.
+
 ### 6.8 Connection states look wrong in `fw ct`
 - `pkts<` stays 0 for connections the host answers: TC egress not attached
   (see 6.2).
@@ -383,6 +401,7 @@ The per-source SYN limit (default 100 SYN/s, burst 200) dropped them.
 | `ipv6: drop` / `pickup: loose` ... | 0 | `fw set` succeeded |
 | `invalid value 'x' for ipv6 (drop\|pass)` | 2 | Known setting, wrong word |
 | `invalid value '0' for syn-rate (1-1000000\|default\|off)` | 2 | Numbers must be 1..max; `0` is rejected on purpose (it would read as "default"); use `off` to disable |
+| `invalid value '0' for halfopen-max (1-1000000\|default\|off)` | 2 | Same rule as `syn-rate`: use `off` to disable |
 | `invalid value 'off' for syn-burst ...` | 2 | A burst can't be off (the bucket needs ≥ 1 token); disable with `syn-rate off` |
 | `usage: fw set ...` | 2 | Unknown setting name |
 
@@ -514,6 +533,13 @@ a short block of plain commands; copy it, replacing `hp` with
 - Section 3/4/15 `data arrived` fails only occasionally: the listener wasn't
   ready within 0.3 s on a heavily loaded machine. Rerun; if it persists,
   raise the `sleep 0.3` in that section.
+- Section 16 `--debug: all N trace calls ... kept` fails: compare
+  `sudo bpftool prog dump xlated name xdp_fw | grep -c trace_vprintk` with
+  `llvm-objdump -d --mcpu=v3 --section=xdp xdp_fw.o | grep -c 'call 0xb1'`.
+  The expected number comes from the **object file**, not from counting
+  `DBG()` lines: clang can merge identical tails (it does for the
+  `syn_limited` / `halfopen_limited` traces). Is `xdp_fw.o` older than `fw`?
+  Rebuild with `make`.
 - `ct_new` lower than expected while nothing was dropped (`ct_invalid`,
   `syn_limited` unchanged): some packets reused the 4-tuple of an existing
   entry. Every `hp` call must have its own `-s BASE` source-port range; see

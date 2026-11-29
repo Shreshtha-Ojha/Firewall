@@ -15,7 +15,7 @@ iptables and nftables.
 | 4 | User-space control CLI | Done (`load/unload/stats/add/del/list/ct`) |
 | 5 | Connection tracking | Done (both directions, TCP state machine, enforcement, per-state timeouts) |
 | 5.5 | Hardening: debug flag, IPv6 policy, loose pickup, automated tests | Done |
-| 6 | SYN-flood mitigation + rate limiting | Step 1 done (per-source SYN rate limit, GCRA); steps 2–3 next |
+| 6 | SYN-flood mitigation + rate limiting | Steps 1–2 done (per-source SYN rate limit, half-open cap); step 3 (flood demo) next |
 | 7 | Live web dashboard | — |
 | 8 | Attack demo | — |
 | 9 | Benchmarks vs iptables/nftables | — |
@@ -73,8 +73,9 @@ sudo ./fw set ipv6 pass                # IPv6 is dropped by default (no IPv6 par
 sudo ./fw set pickup loose             # adopt connections opened before fw load (default: strict)
 sudo ./fw set syn-rate 100             # new-connection SYNs per second per source IP (default 100; off = no limit)
 sudo ./fw set syn-burst 200            # SYNs a source may send back-to-back (default 200)
+sudo ./fw set halfopen-max 256         # unfinished handshakes a source may hold (default 256; off = no cap)
 sudo ./fw list
-sudo ./fw stats   # non_ipv4 tcp udp icmp other_l4 malformed dropped fragment ct_new ct_invalid ct_expired ipv6_dropped ct_adopted syn_limited
+sudo ./fw stats   # non_ipv4 tcp udp icmp other_l4 malformed dropped fragment ct_new ct_invalid ct_expired ipv6_dropped ct_adopted syn_limited halfopen_limited
 sudo ./fw ct      # tracked TCP connections: state, packets, age, idle, ttl
 ```
 
@@ -82,7 +83,7 @@ sudo ./fw ct      # tracked TCP connections: state, packets, age, idle, ttl
 
 ```bash
 make                  # as your user
-sudo tests/run.sh     # ~30 s, 113 checks: recreates the network, sends known packets, checks counters
+sudo tests/run.sh     # ~30 s, ~130 checks: recreates the network, sends known packets, checks counters
 ```
 Exit code 0 = everything passed. On failure it prints which counters moved
 instead; see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
