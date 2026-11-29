@@ -1,3 +1,5 @@
 *.o
 *.skel.h
 fw
+__pycache__/
+*.pyc
