@@ -14,7 +14,7 @@
 # Counters that background traffic can move on their own (IPv6 neighbour
 # discovery: non_ipv4, ipv6_dropped) are only checked with ">=".
 #
-# Exit code: 0 if every check passed, 1 otherwise. Takes about 40 seconds
+# Exit code: 0 if every check passed, 1 otherwise. Takes about 30 seconds
 # (the timeout test must wait out the 10 s CLOSED timeout).
 #
 # WARNING: recreates veth0/veth1 and the "test" netns, and unloads/reloads
@@ -75,7 +75,7 @@ show_deltas() {
         awk '{ d = $4 - $2; if (d) printf "        | %-13s +%d\n", $1, d }'
 }
 
-# expect COUNTER OP N : OP is = or >= ; compares (after - before) with N.
+# expect COUNTER OP N : OP is =, >= or <= ; compares (after - before) with N.
 expect() {
     local name=$1 op=$2 want=$3 b a d ok
     b=$(val "$name" "$TMP/before"); a=$(val "$name" "$TMP/after")
@@ -84,6 +84,7 @@ expect() {
     case $op in
         "=")  ok=$((d == want)) ;;
         ">=") ok=$((d >= want)) ;;
+        "<=") ok=$((d <= want)) ;;
         *)    die "bad op $op" ;;
     esac
     if ((ok)); then pass "$name +$d (want $op $want)"
@@ -111,7 +112,13 @@ reload() {   # reload [--debug] : fresh maps, default settings
         cat "$TMP/load.out" >&2; die "fw load $IF $* failed"; }
 }
 
-hp() { "${NSX[@]}" hping3 "$@" >/dev/null 2>&1; }   # hping3 from the netns
+# hping3 from the netns. ALWAYS pass an explicit source-port base (-s BASE):
+# hping3 picks a "random" base per run that can repeat between runs started
+# close together, and a reused (src port -> dst port) 4-tuple hits an existing
+# conntrack entry instead of creating a new one (ct_new would be off).
+# Bases in use: 30000 (s5), 31000 (s8), 32000/32100 (s9), 33000 (s15),
+# 40000 -k (s6, s13: same tuple on purpose), 41000-44000 (s17).
+hp() { "${NSX[@]}" hping3 "$@" >/dev/null 2>&1; }
 
 # ---------------------------------------------------------------------------
 # Preconditions
@@ -149,11 +156,13 @@ HOST_MAC=$(cat /sys/class/net/$IF/address)
 
 check "XDP program attached in generic mode" sh -c "ip link show $IF | grep -q xdpgeneric"
 check "TC egress filter attached"             sh -c "tc filter show dev $IF egress | grep -q tc_egress"
-for m in stats src_rules port_rules conntrack config; do
+for m in stats src_rules port_rules conntrack config syn_rate; do
     check "map pinned: $m" test -e /sys/fs/bpf/xdp_fw/$m
 done
 check "default: ipv6 drop"     sh -c "$FW list | grep -Eq '^  ipv6 +drop'"
 check "default: pickup strict" sh -c "$FW list | grep -Eq '^  pickup +strict'"
+check "default: syn-rate 100/s"  sh -c "$FW list | grep -Eq '^  syn-rate +100 SYN/s per source \(default\)'"
+check "default: syn-burst 200"   sh -c "$FW list | grep -Eq '^  syn-burst +200 SYNs \(default\)'"
 
 # ---------------------------------------------------------------------------
 section "2. ICMP and ARP pass"
@@ -199,7 +208,7 @@ check "fw ct shows 10.0.0.1:* -> 10.0.0.2:9001" \
 section "5. stray ACKs (ACK scan) are dropped"
 # ---------------------------------------------------------------------------
 begin
-hp -A -c 3 -i u100000 -p 9000 10.0.0.1
+hp -A -c 3 -i u100000 -s 30000 -p 9000 10.0.0.1
 finish
 expect tcp = 3
 expect ct_invalid = 3
@@ -244,7 +253,7 @@ section "8. TCP port rule"
 # ---------------------------------------------------------------------------
 check "add port tcp 9000 drop" "$FW" add port tcp 9000 drop
 begin
-hp -S -c 1 -p 9000 10.0.0.1
+hp -S -c 1 -s 31000 -p 9000 10.0.0.1
 finish
 expect tcp = 1
 expect dropped = 1
@@ -257,12 +266,12 @@ section "9. UDP port rule"
 # ---------------------------------------------------------------------------
 check "add port udp 9001 drop" "$FW" add port udp 9001 drop
 begin
-hp -2 -c 1 -p 9001 10.0.0.1
+hp -2 -c 1 -s 32000 -p 9001 10.0.0.1
 finish
 expect udp = 1
 expect dropped = 1
 begin
-hp -2 -c 1 -p 9002 10.0.0.1
+hp -2 -c 1 -s 32100 -p 9002 10.0.0.1
 finish
 expect udp = 1
 expect dropped = 0
@@ -363,7 +372,7 @@ expect ct_invalid = 0
 kill "$C" 2>/dev/null; wait "$C" 2>/dev/null
 
 begin
-hp -A -c 1 -p 9000 10.0.0.1    # the price: an ACK scan now creates state
+hp -A -c 1 -s 33000 -p 9000 10.0.0.1    # the price: an ACK scan now creates state
 finish
 expect ct_adopted = 1
 expect ct_invalid = 0
@@ -375,11 +384,54 @@ if command -v bpftool >/dev/null; then
     reload
     check "no --debug: 0 trace calls in the loaded program" sh -c "[ \$(bpftool prog dump xlated name xdp_fw | grep -c trace_vprintk) -eq 0 ]"
     reload --debug
-    check "--debug: 2 trace calls"                         sh -c "[ \$(bpftool prog dump xlated name xdp_fw | grep -c trace_vprintk) -eq 2 ]"
+    check "--debug: 3 trace calls (tcp, ct_invalid, syn_limited)" sh -c "[ \$(bpftool prog dump xlated name xdp_fw | grep -c trace_vprintk) -eq 3 ]"
     reload
 else
     skip "bpftool not in root's PATH"
 fi
+
+# ---------------------------------------------------------------------------
+section "17. per-source SYN rate limit (GCRA token bucket)"
+# ---------------------------------------------------------------------------
+# Section 16 ended with a fresh load: empty syn_rate map, default settings.
+check "set syn-rate 10"  "$FW" set syn-rate 10
+check "set syn-burst 5"  "$FW" set syn-burst 5
+begin
+hp -S -c 20 -i u1000 -s 41000 -p 9002 10.0.0.1      # 20 SYNs in ~20 ms from 10.0.0.2
+finish
+# Burst of 5 allowed; at 10/s a 6th token may be earned if hping3 is slow.
+expect ct_new ">=" 5
+expect ct_new "<=" 6
+expect syn_limited ">=" 14
+expect syn_limited "<=" 15
+expect ct_invalid = 0
+
+begin
+hp -S -c 1 -a 10.0.0.3 -s 42000 -p 9002 10.0.0.1    # another (spoofed) source
+finish
+expect ct_new = 1                          # its own, full bucket
+expect syn_limited = 0
+
+sleep 0.6                                  # 0.6 s at 10/s refills the 5-SYN burst
+begin
+hp -S -c 3 -i u1000 -s 43000 -p 9002 10.0.0.1
+finish
+expect ct_new = 3
+expect syn_limited = 0
+
+check "set syn-rate off" "$FW" set syn-rate off
+begin
+hp -S -c 20 -i u1000 -s 44000 -p 9002 10.0.0.1
+finish
+expect ct_new = 20
+expect syn_limited = 0
+
+check "list shows syn-rate off" sh -c "$FW list | grep -Eq '^  syn-rate +off'"
+check_exit "syn-rate 0 rejected"     2 "$FW" set syn-rate 0
+check_exit "syn-rate 2000000 rejected" 2 "$FW" set syn-rate 2000000
+check_exit "syn-burst off rejected"  2 "$FW" set syn-burst off
+check "set syn-rate default"  "$FW" set syn-rate default
+check "set syn-burst default" "$FW" set syn-burst default
 
 # ---------------------------------------------------------------------------
 printf '\n%s%d passed, %d failed, %d skipped%s  (%ds)\n' \

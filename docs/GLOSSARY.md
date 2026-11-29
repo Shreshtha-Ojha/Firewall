@@ -106,6 +106,10 @@ stored key (hash maps), as opposed to prefix/range matching.
 space. libbpf freezes `.rodata` after load, which is what lets the verifier
 treat its values as constants.
 
+**GCRA (Generic Cell Rate Algorithm)** — A token bucket stored as one
+timestamp, the theoretical arrival time. Allows a burst of *b* and a rate of
+*r* per second; updatable with a single compare-and-swap.
+
 **Generic XDP (xdpgeneric / SKB mode)** — XDP run by the kernel after the
 `sk_buff` is created. Works everywhere; slower than native.
 
@@ -113,6 +117,9 @@ treat its values as constants.
 map per section (`.bss`, `.data`, `.rodata`). User space accesses it through
 the skeleton (`skel->rodata->name`); `const volatile` makes it a
 load-time setting.
+
+**Half-open connection** — A TCP connection whose handshake started (SYN
+seen) but never completed. SYN floods create huge numbers of them.
 
 **Hash map (`BPF_MAP_TYPE_HASH`)** — Map storing arbitrary keys with O(1)
 average lookup; only inserted keys use memory.
@@ -173,6 +180,10 @@ it up, instead of scanning for dead entries.
 **Map (BPF map)** — Kernel-managed key/value storage shared between BPF
 programs and user space.
 
+**NAT (Network Address Translation)** — A router rewriting many private
+addresses to one public address. To a server, all those users look like one
+source IP, which matters for per-source limits.
+
 **Native XDP (driver mode)** — XDP run inside the NIC driver before any
 `sk_buff` allocation. Fastest mode; not available on WSL2.
 
@@ -213,9 +224,16 @@ backwards; what `bpf_ktime_get_ns()` returns.
 **Qdisc (queueing discipline)** — The TC component attached to an interface
 that decides how packets are queued and scheduled.
 
+**Rate limiting** — Capping how many events (packets, SYNs, requests) are
+allowed per unit of time, usually per source.
+
 **RCU (Read-Copy-Update)** — Kernel synchronisation scheme where updates
 publish a new copy and free the old one only after current readers finish, so
 readers never block or see half-written data.
+
+**Spoofing (IP address spoofing)** — Sending packets with a forged source
+address. Replies go to the forged address, so the sender can't complete a
+handshake, but can still flood.
 
 **SYN / SYN-ACK / ACK (three-way handshake)** — The three TCP packets that
 open a connection. A SYN without ACK is the only packet that starts one.
@@ -239,6 +257,9 @@ mid-stream (loose) or only ones it saw start with a SYN (strict).
 **Stateless / stateful firewall** — Stateless judges each packet alone;
 stateful also uses remembered connection state.
 
+**SYN flood** — A denial-of-service attack sending many TCP SYNs that are never
+completed, using up the target's memory for half-open connections.
+
 **TCP state machine** — The sequence of states a TCP connection moves
 through (handshake, established, closing), driven by SYN/ACK/FIN/RST flags.
 
@@ -250,6 +271,10 @@ receive-side capture happens after the XDP program, so packets XDP dropped
 are invisible to tcpdump on that interface.
 
 **TCX** — Newer (kernel 6.6+) `bpf_link`-based way to attach TC BPF programs.
+
+**Token bucket** — A rate-limiting model: a bucket holds up to *b* tokens,
+refilled at *r* per second; each event takes a token; an empty bucket means
+drop.
 
 **Trace pipe (tracefs)** — `/sys/kernel/debug/tracing/trace_pipe`: a
 kernel file that streams `bpf_printk` output. Reading it consumes the lines.

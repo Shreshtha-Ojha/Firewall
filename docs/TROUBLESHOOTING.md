@@ -1,6 +1,6 @@
 # Troubleshooting and debugging guide
 
-_Current as of milestone 5.5 steps 3–4 (loose pickup, automated tests).
+_Current as of milestone 6 step 1 (per-source SYN rate limit).
 **First thing to run when something seems broken: `sudo tests/run.sh`.** It
 checks every path below and prints the counters that moved when a check
 fails (see section 10). Update this file whenever a new error
@@ -88,7 +88,9 @@ flowchart TD
     T -- no --> M
     T -- yes, tcp++ --> TR{port_rules tcp dport = drop?}
     TR -- yes --> D3[DROP<br/>dropped++]
-    TR -- no --> CT{ct_track:<br/>live entry, or SYN without ACK?}
+    TR -- no --> SL{SYN w/o ACK and source<br/>over syn-rate / syn-burst?}
+    SL -- yes --> SLD[DROP<br/>syn_limited++]
+    SL -- no --> CT{ct_track:<br/>live entry, or SYN without ACK?}
     CT -- no, but loose pickup<br/>and ACK w/o SYN/RST --> AD[PASS, adopted<br/>ct_adopted++]
     CT -- no --> X[DROP<br/>ct_invalid++]
     CT -- yes --> TP[PASS]
@@ -99,7 +101,7 @@ Notes that matter when debugging:
   a port rule or by conntrack is counted in `tcp` *and* in `dropped` /
   `ct_invalid`. A packet dropped by a **source** rule is counted only in
   `dropped`: it never reaches the protocol switch.
-- **Total drops = `dropped` + `malformed` + `ct_invalid` + `ipv6_dropped`.**
+- **Total drops = `dropped` + `malformed` + `ct_invalid` + `ipv6_dropped` + `syn_limited`.**
 - **Outbound** packets (the host sending) are never dropped. `tc_egress` only
   records them in `conntrack`. If something the host *sends* disappears,
   the firewall is not the cause.
@@ -129,6 +131,7 @@ until `fw unload` (which deletes the map).
 | `ct_new` | A conntrack entry was created (XDP or TC) | One per connection. Climbing fast with few real connections = SYN flood (milestone 6) |
 | `ct_invalid` | Inbound TCP with no live entry and not a bare SYN | See [6.2](#62-tcp-connections-hang-or-get-reset-ct_invalid-rises) |
 | `ct_expired` | A lookup found an entry idle past its timeout (deleted) | Normal over time. High right after long idle periods |
+| `syn_limited` | A new-connection SYN exceeded its source's rate (`syn-rate`, `syn-burst`) | Under attack: working as intended. Otherwise a legitimate client opening many connections (load test, crawler, many users behind one NAT address): see 6.9 |
 | `ct_adopted` | Loose pickup created an entry from a mid-stream ACK | Only moves after `fw set pickup loose`. Rising steadily while loose = ACK-scan probes are getting in; switch back to `strict` |
 | `ipv6_dropped` | IPv6 frame dropped by the IPv6 policy (default drop) | Expected: the kernel sends IPv6 neighbour/router discovery by itself. If IPv6 *should* work, `fw set ipv6 pass` |
 
@@ -334,6 +337,25 @@ discovery, so even `ping -6` to a directly connected neighbour fails.
 3. Is it *outgoing*? XDP only sees inbound frames. The host's own IPv6
    packets leave freely; only the replies are dropped.
 
+### 6.9 Some new connections fail, `syn_limited` rises
+The per-source SYN limit (default 100 SYN/s, burst 200) dropped them.
+- Check: `sudo ./fw list` (the `syn-rate` / `syn-burst` lines) and
+  `sudo ./fw stats | grep syn_limited` before/after the failing attempt.
+- Which source? Load with `--debug` and watch for `syn_limited` lines in
+  the trace pipe (section 8.1), or inspect the limiter:
+  `sudo bpftool map dump pinned /sys/fs/bpf/xdp_fw/syn_rate`. Keys are
+  source IPs in network order, which bpftool prints as a little-endian
+  number: 10.0.0.2 = bytes `0a 00 00 02` = `33554442` (0x0200000a). Values
+  are the GCRA arrival time in ns of `CLOCK_MONOTONIC`. A source whose value
+  is well in the future is currently being limited.
+- Fix for a legitimate heavy client or a NAT address: raise the limits
+  (`fw set syn-rate 1000`, `fw set syn-burst 2000`), or `fw set syn-rate off`
+  while testing. A source rule `pass` does **not** exempt a source from the
+  limiter.
+- The client retries anyway: TCP retransmits a dropped SYN after ~1 s, then
+  2 s, 4 s ... So under a moderate limit, connections are *delayed* rather
+  than refused.
+
 ### 6.8 Connection states look wrong in `fw ct`
 - `pkts<` stays 0 for connections the host answers: TC egress not attached
   (see 6.2).
@@ -360,6 +382,8 @@ discovery, so even `ping -6` to a directly connected neighbour fails.
 | `iteration failed: ...` | 0 | Listing aborted early; rare. Rerun |
 | `ipv6: drop` / `pickup: loose` ... | 0 | `fw set` succeeded |
 | `invalid value 'x' for ipv6 (drop\|pass)` | 2 | Known setting, wrong word |
+| `invalid value '0' for syn-rate (1-1000000\|default\|off)` | 2 | Numbers must be 1..max; `0` is rejected on purpose (it would read as "default"); use `off` to disable |
+| `invalid value 'off' for syn-burst ...` | 2 | A burst can't be off (the bucket needs ≥ 1 token); disable with `syn-rate off` |
 | `usage: fw set ...` | 2 | Unknown setting name |
 
 ---
@@ -490,6 +514,10 @@ a short block of plain commands; copy it, replacing `hp` with
 - Section 3/4/15 `data arrived` fails only occasionally: the listener wasn't
   ready within 0.3 s on a heavily loaded machine. Rerun; if it persists,
   raise the `sleep 0.3` in that section.
+- `ct_new` lower than expected while nothing was dropped (`ct_invalid`,
+  `syn_limited` unchanged): some packets reused the 4-tuple of an existing
+  entry. Every `hp` call must have its own `-s BASE` source-port range; see
+  the comment above `hp()` in `tests/run.sh`.
 - Section 13 (`(expired)`) depends on the 10 s CLOSED timeout. If
   `CT_TIMEOUT_CLOSED_S` was changed in `fw_common.h`, adjust the wait.
 

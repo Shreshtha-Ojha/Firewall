@@ -20,6 +20,7 @@ enum stat_idx {
     STAT_CT_EXPIRED,    // entries found idle past their timeout (deleted lazily)
     STAT_IPV6_DROPPED,  // IPv6 frames dropped by the IPv6 policy (default: drop)
     STAT_CT_ADOPTED,    // mid-stream connections adopted in loose pickup mode
+    STAT_SYN_LIMITED,   // new-connection SYNs dropped by the per-source rate limit
     STAT_MAX,
 };
 
@@ -29,8 +30,21 @@ enum stat_idx {
 enum cfg_idx {
     CFG_IPV6_ALLOW = 0, // 0 = drop IPv6 (default), 1 = pass it uninspected
     CFG_CT_LOOSE,       // 0 = strict pickup (default), 1 = adopt mid-stream TCP
+    CFG_SYN_RATE,       // SYNs per second per source; 0 = default, CFG_OFF = no limit
+    CFG_SYN_BURST,      // SYNs a source may send back-to-back; 0 = default
     CFG_MAX,
 };
+
+// Numeric settings: 0 always means "built-in default", so a fresh config map
+// is protected without any initialisation; CFG_OFF disables a limit.
+#define CFG_OFF            0xFFFFFFFFu
+#define SYN_RATE_DEFAULT   100      // SYN/s per source IP
+#define SYN_BURST_DEFAULT  200      // back-to-back SYNs allowed per source IP
+#define SYN_RATE_MAX       1000000  // fw rejects larger values
+#define SYN_BURST_MAX      1000000
+
+// Per-source SYN limiter entries (LRU: spoofed sources can't exhaust it).
+#define SYN_RATE_ENTRIES   65536
 
 // Values stored in the rule maps.
 enum action {

@@ -10,6 +10,7 @@
 //  - Weak-point fix: per-packet bpf_printk only when loaded with --debug.
 //  - Weak-point fix: IPv6 dropped by default (`config` map, `fw set ipv6`).
 //  - Weak-point fix: optional loose pickup (`fw set pickup loose`).
+//  - Milestone 6, step 1: per-source SYN rate limit (GCRA, lock-free).
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/ip.h>
@@ -39,6 +40,17 @@ struct {
     __type(key, __u32);
     __type(value, __u32);
 } config SEC(".maps");
+
+// Per-source-IP SYN limiter state: key = IPv4 source address (network
+// order), value = GCRA "theoretical arrival time" in ns (see syn_limited()).
+// LRU: a flood from many (spoofed) sources evicts old entries instead of
+// filling the map; an evicted source just starts with a full burst again.
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, SYN_RATE_ENTRIES);
+    __type(key, __u32);
+    __type(value, __u64);
+} syn_rate SEC(".maps");
 
 // Source-address rules, e.g. 10.0.0.0/24 -> DROP, 10.0.0.5/32 -> PASS.
 // A lookup returns the value of the LONGEST matching prefix.
@@ -253,6 +265,57 @@ unknown:;
     return 1;
 }
 
+// Per-source SYN rate limit, GCRA (Generic Cell Rate Algorithm), which is
+// equivalent to a token bucket of size `burst` refilled at `rate` per second,
+// but whose whole state is ONE timestamp per source, the "theoretical
+// arrival time" (TAT): the time at which the source's bucket would be full
+// again. With T = 1 s / rate (time to earn one token) and
+// tau = (burst - 1) * T (how far ahead of real time a source may run):
+//
+//     tat = max(TAT, now)
+//     if (tat - now > tau)  -> over the limit: drop, TAT unchanged
+//     else                  -> allowed: TAT = tat + T
+//
+// One u64 means one compare-and-swap updates it atomically from any CPU,
+// without bpf_spin_lock (which LRU maps don't support).
+// Returns 1 if this SYN must be dropped.
+static __always_inline int syn_limited(__u32 saddr, __u64 now)
+{
+    __u32 rate = cfg_get(CFG_SYN_RATE);
+    if (rate == CFG_OFF)
+        return 0;
+    if (rate == 0)
+        rate = SYN_RATE_DEFAULT;
+    __u32 burst = cfg_get(CFG_SYN_BURST);
+    if (burst == 0 || burst == CFG_OFF)
+        burst = SYN_BURST_DEFAULT;
+
+    __u64 T   = 1000000000ULL / rate;       // ns per token; rate >= 1 here
+    __u64 tau = (__u64)(burst - 1) * T;
+
+    __u64 *tatp = bpf_map_lookup_elem(&syn_rate, &saddr);
+    if (!tatp) {
+        // First SYN from this source: allowed, one token used.
+        // BPF_NOEXIST: if another CPU created it first, keep theirs.
+        __u64 tat = now + T;
+        bpf_map_update_elem(&syn_rate, &saddr, &tat, BPF_NOEXIST);
+        return 0;
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 3; i++) {
+        __u64 old = *(volatile __u64 *)tatp;
+        __u64 tat = old > now ? old : now;
+        if (tat - now > tau)
+            return 1;                           // bucket empty
+        if (__sync_val_compare_and_swap(tatp, old, tat + T) == old)
+            return 0;                           // token taken
+    }
+    // Lost the race 3 times: several CPUs are taking SYNs from this one
+    // source at the same moment, which only happens under a flood. Drop.
+    return 1;
+}
+
 enum parse_result {
     PARSE_OK = 0,
     PARSE_IPV6,
@@ -368,11 +431,21 @@ int xdp_fw(struct xdp_md *ctx)
             count(STAT_DROPPED);
             return XDP_DROP;
         }
+        __u8 flags = tcp_flags_of(tcp);
+        // Rate-limit connection attempts per source BEFORE conntrack, so a
+        // SYN flood from one source can't fill the connection table.
+        if ((flags & CT_TCP_SYN) && !(flags & CT_TCP_ACK) &&
+            syn_limited(ip->saddr, bpf_ktime_get_ns())) {
+            count(STAT_SYN_LIMITED);
+            DBG("syn_limited %pI4:%u -> %pI4:%u",
+                &ip->saddr, bpf_ntohs(tcp->source),
+                &ip->daddr, bpf_ntohs(tcp->dest));
+            return XDP_DROP;
+        }
         // Only packets that survived the rules create/update state.
         // Stateful policy: a TCP packet must belong to a known connection,
         // or be a SYN opening a new one. Anything else (stray ACK, unsolicited
         // SYN-ACK, RST/FIN for a connection that never existed) is dropped.
-        __u8 flags = tcp_flags_of(tcp);
         if (!ct_track(IPPROTO_TCP, ip->saddr, tcp->source, ip->daddr, tcp->dest,
                       flags)) {
             count(STAT_CT_INVALID);

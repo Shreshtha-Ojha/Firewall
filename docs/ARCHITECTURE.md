@@ -1,6 +1,6 @@
 # Architecture
 
-_Current as of milestone 5.5 (complete; `sudo tests/run.sh` passes 90/90). Milestone 5 complete and tested. UDP parsing and `fw del` done and tested. For failures see [TROUBLESHOOTING.md](TROUBLESHOOTING.md)._
+_Current as of milestone 6 step 1 (per-source SYN rate limit, tested; `sudo tests/run.sh` 113/113). Milestone 5 complete and tested. UDP parsing and `fw del` done and tested. For failures see [TROUBLESHOOTING.md](TROUBLESHOOTING.md)._
 
 ## Components
 
@@ -73,7 +73,9 @@ flowchart TD
     G -- no --> M
     G -- yes --> T[stats.tcp++] --> P{port_rules&#91;TCP, dport&#93;<br/>== DROP?}
     P -- yes --> X
-    P -- no --> CT{ct_track: live entry,<br/>or new SYN?}
+    P -- no --> SL{SYN w/o ACK and<br/>source over its rate?<br/>syn_rate GCRA}
+    SL -- yes --> SLD[stats.syn_limited++<br/>XDP_DROP]
+    SL -- no --> CT{ct_track: live entry,<br/>or new SYN?}
     CT -- yes --> TP[update/create entry<br/>XDP_PASS]
     CT -- "no; loose pickup and ACK w/o SYN/RST" --> AD[adopt as ESTABLISHED<br/>stats.ct_adopted++<br/>XDP_PASS]
     CT -- no --> CI[stats.ct_invalid++<br/>XDP_DROP]
@@ -102,21 +104,23 @@ connection the host opens on egress is recognised when replies arrive at XDP.
 
 | Map | Type | Key | Value | Written by | Read by |
 |---|---|---|---|---|---|
-| `stats` | `ARRAY`, 13 entries (`STAT_MAX`) | `__u32` index (`enum stat_idx`) | `__u64` counter | XDP program (atomic add) | user space |
+| `stats` | `ARRAY`, 14 entries (`STAT_MAX`) | `__u32` index (`enum stat_idx`) | `__u64` counter | XDP program (atomic add) | user space |
 | `src_rules` | `LPM_TRIE`, ≤1024 entries, `BPF_F_NO_PREALLOC` | `{__u32 prefixlen (host order); __u32 addr (network order)}` | `__u32` action: 0 PASS, 1 DROP | user space | XDP program |
 | `port_rules` | `HASH`, ≤1024 entries | `{__u8 proto; __u8 pad=0; __u16 dport (network order)}` | `__u32` action | user space | XDP program |
 | `conntrack` | `LRU_HASH`, 65,536 entries | `ct_key` (16 B): normalised `{addr_lo, addr_hi, port_lo, port_hi, proto, pad[3]}`, network order | `ct_entry` (40 B): created/last-seen ns, packets per direction, packed `state` (TCP state + FIN bits, CAS-updated), `orig_is_lo` | XDP + TC programs | user space (`fw ct`) |
+| `config` | `ARRAY`, `CFG_MAX` (4) entries | `__u32` index (`enum cfg_idx`) | `__u32` setting. `CFG_IPV6_ALLOW`: 0 drop (default), 1 pass. `CFG_CT_LOOSE`: 0 strict (default), 1 loose. `CFG_SYN_RATE`: SYN/s per source, 0 = default 100, `0xFFFFFFFF` = off. `CFG_SYN_BURST`: 0 = default 200 | user space (`fw set`) | XDP + TC programs |
+| `syn_rate` | `LRU_HASH`, 65,536 entries | `__u32` source IPv4 (network order) | `__u64` GCRA theoretical arrival time (ns, `CLOCK_MONOTONIC`), CAS-updated | XDP program | (debugging: `bpftool map dump`) |
 
 `stats` indices: 0 non-IPv4, 1 TCP, 2 UDP, 3 ICMP, 4 other L4, 5 malformed,
 6 dropped, 7 non-first fragment, 8 conntrack entries created,
 9 TCP with no connection (dropped), 10 entries expired, 11 IPv6 dropped by
-policy, 12 connections adopted (loose pickup).
-
-| `config` | `ARRAY`, `CFG_MAX` (2) entries | `__u32` index (`enum cfg_idx`) | `__u32` setting. `CFG_IPV6_ALLOW`: 0 drop (default), 1 pass. `CFG_CT_LOOSE`: 0 strict pickup (default), 1 loose | user space (`fw set`) | XDP + TC programs |
+policy, 12 connections adopted (loose pickup), 13 SYNs dropped by the
+per-source rate limit.
 
 Every `config` setting is defined so that **0 is the safe value**: a fresh
 array map is zero-filled, so the firewall fails closed even if `fw` never
-writes it.
+writes it. For numeric settings, 0 means "built-in default" (so the SYN
+limit is on without setup) and `CFG_OFF` disables.
 
 **Internal (not pinned):** `xdp_fw.rodata`, created by libbpf from the
 program's `const` globals and `bpf_printk` format strings. It holds
@@ -139,6 +143,11 @@ Changing it requires a reload.
 - TCP packets that pass the rules are recorded in `conntrack`. Ingress via
   XDP, egress via TC. Each entry follows a flags-only TCP state machine:
   SYN_SENT → SYN_RECV → ESTABLISHED → FIN_WAIT → CLOSED (RST → CLOSED).
+- **SYN rate limit (inbound TCP, after the port rules):** each source IP may
+  send `syn-burst` SYNs-without-ACK back-to-back and `syn-rate` per second
+  sustained (default 200 / 100/s); excess SYNs are dropped (`syn_limited`)
+  before they can create conntrack state. GCRA, one CAS-updated timestamp per
+  source.
 - **Stateful policy (inbound TCP):** pass if the packet belongs to a live
   connection or is a SYN without ACK; otherwise drop (`ct_invalid`).
 - **Pickup:** strict by default (connections older than the current table
@@ -151,5 +160,5 @@ Changing it requires a reload.
 
 ## Not yet built
 
-SYN-flood/rate limiting (M6),
+SYN-flood step 2 (half-open cap) and step 3 (flood demo) (M6),
 dashboard (M7), attack demo (M8), benchmarks (M9).

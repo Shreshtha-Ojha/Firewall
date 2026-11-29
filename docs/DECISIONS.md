@@ -45,3 +45,7 @@
 | 2026-11-29 | Optional loose pickup (`fw set pickup loose`, `CFG_CT_LOOSE`), strict default; adopt only ACK without SYN/RST, as ESTABLISHED; own counter `ct_adopted` | Survive reloads when needed without opening ACK scans by default |
 | 2026-11-29 | `fw set` is table-driven (`settings[]`), value 0 = safe word | One code path for all runtime settings |
 | 2026-11-29 | End-to-end test suite `tests/run.sh` asserting counter deltas; `tests/craft.py` for malformed frames; refuses stale `./fw` | One command to check every path; deltas show which check decided; no root-owned build files |
+| 2026-11-29 | Per-source SYN rate limit with GCRA (one `__u64` TAT per source in an LRU hash, CAS-updated); default 100 SYN/s, burst 200 | Lock-free (no spin locks in LRU maps); per-source isolation; LRU survives spoofed floods; default-on via 0 = default |
+| 2026-11-29 | SYN limit applies to SYN-without-ACK on ingress, after rules and before conntrack; dropped SYNs don't advance the TAT | Limited SYNs never create state; rule-dropped SYNs don't use tokens; behaviour is exactly "rate r" |
+| 2026-11-29 | Numeric settings in `fw set`: 1..max, `default` (stored 0), `off` (`0xFFFFFFFF`); literal 0 rejected | Keeps "stored 0 = safe default" for numbers; avoids 0 meaning two things |
+| 2026-11-29 | Every hping3 call in `tests/run.sh` uses an explicit, distinct source-port base | hping3's per-run base port can repeat; reused 4-tuples hit existing conntrack entries and made `ct_new` assertions flaky |

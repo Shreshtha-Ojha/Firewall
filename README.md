@@ -14,8 +14,8 @@ iptables and nftables.
 | 3 | Stateless rules in BPF maps | Done (CIDR source + TCP/UDP port rules) |
 | 4 | User-space control CLI | Done (`load/unload/stats/add/del/list/ct`) |
 | 5 | Connection tracking | Done (both directions, TCP state machine, enforcement, per-state timeouts) |
-| 5.5 | Hardening: debug flag, IPv6 policy, loose pickup, automated tests | Done (`sudo tests/run.sh`: 90/90) |
-| 6 | SYN-flood mitigation + rate limiting | — |
+| 5.5 | Hardening: debug flag, IPv6 policy, loose pickup, automated tests | Done |
+| 6 | SYN-flood mitigation + rate limiting | Step 1 done (per-source SYN rate limit, GCRA); steps 2–3 next |
 | 7 | Live web dashboard | — |
 | 8 | Attack demo | — |
 | 9 | Benchmarks vs iptables/nftables | — |
@@ -71,8 +71,10 @@ sudo ./fw del src 10.0.0.0/24          # remove exactly that rule (the /32 stays
 sudo ./fw del port tcp 22
 sudo ./fw set ipv6 pass                # IPv6 is dropped by default (no IPv6 parser); allow it uninspected
 sudo ./fw set pickup loose             # adopt connections opened before fw load (default: strict)
+sudo ./fw set syn-rate 100             # new-connection SYNs per second per source IP (default 100; off = no limit)
+sudo ./fw set syn-burst 200            # SYNs a source may send back-to-back (default 200)
 sudo ./fw list
-sudo ./fw stats   # non_ipv4 tcp udp icmp other_l4 malformed dropped fragment ct_new ct_invalid ct_expired ipv6_dropped ct_adopted
+sudo ./fw stats   # non_ipv4 tcp udp icmp other_l4 malformed dropped fragment ct_new ct_invalid ct_expired ipv6_dropped ct_adopted syn_limited
 sudo ./fw ct      # tracked TCP connections: state, packets, age, idle, ttl
 ```
 
@@ -80,7 +82,7 @@ sudo ./fw ct      # tracked TCP connections: state, packets, age, idle, ttl
 
 ```bash
 make                  # as your user
-sudo tests/run.sh     # ~40 s: recreates the network, sends known packets, checks counters
+sudo tests/run.sh     # ~30 s, 113 checks: recreates the network, sends known packets, checks counters
 ```
 Exit code 0 = everything passed. On failure it prints which counters moved
 instead; see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
@@ -97,7 +99,8 @@ Coverage is listed in [milestone 5.5, step 4](docs/milestones/05.5-hardening.md#
   [3](docs/milestones/03-stateless-rules.md) ·
   [4](docs/milestones/04-control-cli.md) ·
   [5](docs/milestones/05-connection-tracking.md) ·
-  [5.5](docs/milestones/05.5-hardening.md)
+  [5.5](docs/milestones/05.5-hardening.md) ·
+  [6](docs/milestones/06-syn-flood-and-rate-limiting.md)
 
 ## Results
 

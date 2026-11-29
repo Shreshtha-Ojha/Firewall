@@ -12,6 +12,8 @@
 //   fw del port <tcp|udp> <port>
 //   fw set ipv6 <drop|pass>               IPv6 policy (default drop), runtime
 //   fw set pickup <strict|loose>          conntrack pickup (default strict), runtime
+//   fw set syn-rate <N|default|off>       per-source SYN/s limit (default 100)
+//   fw set syn-burst <N|default>          per-source SYN burst (default 200)
 //   fw list
 //   fw conntrack                          (alias: fw ct)
 //
@@ -43,7 +45,7 @@
 
 // Every map the program defines, by name. Used for pinning and cleanup.
 static const char *const map_names[] = { "stats", "src_rules", "port_rules", "conntrack",
-                                          "config" };
+                                          "config", "syn_rate" };
 #define N_MAPS (sizeof(map_names) / sizeof(map_names[0]))
 
 static const char *const stat_names[STAT_MAX] = {
@@ -60,6 +62,7 @@ static const char *const stat_names[STAT_MAX] = {
     [STAT_CT_EXPIRED]= "ct_expired",
     [STAT_IPV6_DROPPED] = "ipv6_dropped",
     [STAT_CT_ADOPTED]   = "ct_adopted",
+    [STAT_SYN_LIMITED]  = "syn_limited",
 };
 
 static void pin_path(char *buf, size_t n, const char *map)
@@ -542,22 +545,82 @@ static int list_port_rules(void)
 // Runtime settings (`config` map)
 // ---------------------------------------------------------------------------
 
-// One row per `fw set` setting. words[v] is the word for stored value v, so
-// words[0] is always the safe default (see enum cfg_idx).
+// One row per `fw set` setting. Two kinds:
+//  - word settings: words[v] is the word for stored value v (0 or 1), and
+//    words[0] is always the safe default (see enum cfg_idx);
+//  - numeric settings (numeric = 1): a number in 1..max, "default" (stored
+//    as 0 = built-in default `def`), or "off" (CFG_OFF) if allow_off.
 struct setting {
     const char *name;
     __u32       idx;
     const char *words[2];
     const char *note[2];        // extra text for `fw list`, per value
+    int         numeric;
+    __u32       def, max;
+    int         allow_off;
+    const char *unit;
 };
 
 static const struct setting settings[] = {
-    { "ipv6",   CFG_IPV6_ALLOW, { "drop", "pass" },    { "", " (uninspected)" } },
-    { "pickup", CFG_CT_LOOSE,   { "strict", "loose" }, { "", " (mid-stream TCP adopted)" } },
+    { "ipv6",   CFG_IPV6_ALLOW, .words = { "drop", "pass" },
+      .note = { "", " (uninspected)" } },
+    { "pickup", CFG_CT_LOOSE,   .words = { "strict", "loose" },
+      .note = { "", " (mid-stream TCP adopted)" } },
+    { "syn-rate",  CFG_SYN_RATE,  .numeric = 1, .def = SYN_RATE_DEFAULT,
+      .max = SYN_RATE_MAX,  .allow_off = 1, .unit = " SYN/s per source" },
+    { "syn-burst", CFG_SYN_BURST, .numeric = 1, .def = SYN_BURST_DEFAULT,
+      .max = SYN_BURST_MAX, .allow_off = 0, .unit = " SYNs" },
 };
 #define N_SETTINGS (sizeof(settings) / sizeof(settings[0]))
 
-// fw set <name> <word>
+// Text -> stored value for one setting. Returns 0 on success.
+static int parse_setting(const struct setting *st, const char *s, __u32 *val)
+{
+    if (!st->numeric) {
+        if (!strcmp(s, st->words[0])) { *val = 0; return 0; }
+        if (!strcmp(s, st->words[1])) { *val = 1; return 0; }
+        fprintf(stderr, "invalid value '%s' for %s (%s|%s)\n",
+                s, st->name, st->words[0], st->words[1]);
+        return -1;
+    }
+    if (!strcmp(s, "default"))            { *val = 0;       return 0; }
+    if (st->allow_off && !strcmp(s, "off")) { *val = CFG_OFF; return 0; }
+    char *end;
+    errno = 0;
+    unsigned long n = strtoul(s, &end, 10);
+    if (errno || end == s || *end || n == 0 || n > st->max) {
+        fprintf(stderr, "invalid value '%s' for %s (1-%u|default%s)\n",
+                s, st->name, st->max, st->allow_off ? "|off" : "");
+        return -1;
+    }
+    *val = (__u32)n;
+    return 0;
+}
+
+// Stored value -> text, e.g. "100 SYN/s per source (default)".
+static void fmt_setting(const struct setting *st, __u32 val, char *buf, size_t n)
+{
+    if (!st->numeric)
+        snprintf(buf, n, "%s%s", val <= 1 ? st->words[val] : "?",
+                 val <= 1 ? st->note[val] : "");
+    else if (val == CFG_OFF)
+        snprintf(buf, n, "off (no limit)");
+    else if (val == 0)
+        snprintf(buf, n, "%u%s (default)", st->def, st->unit);
+    else
+        snprintf(buf, n, "%u%s", val, st->unit);
+}
+
+static void set_usage(void)
+{
+    fprintf(stderr, "usage: fw set ipv6 <drop|pass>\n"
+                    "       fw set pickup <strict|loose>\n"
+                    "       fw set syn-rate <1-%u|default|off>\n"
+                    "       fw set syn-burst <1-%u|default>\n",
+            SYN_RATE_MAX, SYN_BURST_MAX);
+}
+
+// fw set <name> <value>
 static int cmd_set(int argc, char **argv)
 {
     for (size_t i = 0; argc == 2 && i < N_SETTINGS; i++) {
@@ -565,28 +628,25 @@ static int cmd_set(int argc, char **argv)
         if (strcmp(argv[0], st->name))
             continue;
         __u32 val;
-        if (!strcmp(argv[1], st->words[0]))      val = 0;
-        else if (!strcmp(argv[1], st->words[1])) val = 1;
-        else {
-            fprintf(stderr, "invalid value '%s' for %s (%s|%s)\n",
-                    argv[1], st->name, st->words[0], st->words[1]);
+        if (parse_setting(st, argv[1], &val))
             return 2;
-        }
         int fd = open_pinned("config");
         if (fd < 0)
             return 1;
         // Array maps always contain every index, so this is an overwrite
         // (BPF_EXIST would work too; BPF_NOEXIST would always fail).
         int err = bpf_map_update_elem(fd, &st->idx, &val, BPF_ANY);
-        if (err)
+        if (err) {
             fprintf(stderr, "failed to update config: %s\n", strerror(errno));
-        else
-            printf("%s: %s\n", st->name, st->words[val]);
+        } else {
+            char txt[64];
+            fmt_setting(st, val, txt, sizeof(txt));
+            printf("%s: %s\n", st->name, txt);
+        }
         close(fd);
         return err ? 1 : 0;
     }
-    fprintf(stderr, "usage: fw set ipv6 <drop|pass>\n"
-                    "       fw set pickup <strict|loose>\n");
+    set_usage();
     return 2;
 }
 
@@ -605,8 +665,9 @@ static int list_settings(void)
             rc = 1;
             continue;
         }
-        printf("  %-7s %s%s\n", st->name, val <= 1 ? st->words[val] : "?",
-               val <= 1 ? st->note[val] : "");
+        char txt[64];
+        fmt_setting(st, val, txt, sizeof(txt));
+        printf("  %-9s %s\n", st->name, txt);
     }
     close(fd);
     return rc;
@@ -709,9 +770,11 @@ static void usage(const char *prog)
             "  %s del port <tcp|udp> <port>\n"
             "  %s set ipv6 <drop|pass>\n"
             "  %s set pickup <strict|loose>\n"
+            "  %s set syn-rate <N|default|off>\n"
+            "  %s set syn-burst <N|default>\n"
             "  %s list\n"
             "  %s conntrack | ct\n",
-            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv)
