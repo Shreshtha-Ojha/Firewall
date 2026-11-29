@@ -460,7 +460,9 @@ and the host compiler.
 - ~~No TCP state~~ — step 3. TCP state is flags-only (no sequence-number /
   window validation).
 - ~~Entries never expire~~ — step 4 (lazy, per-state timeouts).
-- Strict pickup: reloading the firewall breaks connections already open.
+- ~~Strict pickup: reloading the firewall breaks connections already open~~:
+  optional loose pickup added in [milestone 5.5](05.5-hardening.md), step 3
+  (`fw set pickup loose`); strict remains the default.
 - Timeouts are compile-time constants (not configurable at runtime yet).
 - UDP isn't tracked: UDP is parsed and filtered by port rules (milestone 2/3),
   but has no conntrack entries.

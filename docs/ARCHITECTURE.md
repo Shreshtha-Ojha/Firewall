@@ -1,6 +1,6 @@
 # Architecture
 
-_Current as of milestone 5.5 step 2 (IPv6 policy). Milestone 5 complete and tested. UDP parsing and `fw del` done and tested. For failures see [TROUBLESHOOTING.md](TROUBLESHOOTING.md)._
+_Current as of milestone 5.5 (complete; `sudo tests/run.sh` passes 90/90). Milestone 5 complete and tested. UDP parsing and `fw del` done and tested. For failures see [TROUBLESHOOTING.md](TROUBLESHOOTING.md)._
 
 ## Components
 
@@ -75,6 +75,7 @@ flowchart TD
     P -- yes --> X
     P -- no --> CT{ct_track: live entry,<br/>or new SYN?}
     CT -- yes --> TP[update/create entry<br/>XDP_PASS]
+    CT -- "no; loose pickup and ACK w/o SYN/RST" --> AD[adopt as ESTABLISHED<br/>stats.ct_adopted++<br/>XDP_PASS]
     CT -- no --> CI[stats.ct_invalid++<br/>XDP_DROP]
     F -- UDP --> UH{UDP header<br/>in bounds?}
     UH -- no --> M
@@ -101,7 +102,7 @@ connection the host opens on egress is recognised when replies arrive at XDP.
 
 | Map | Type | Key | Value | Written by | Read by |
 |---|---|---|---|---|---|
-| `stats` | `ARRAY`, 12 entries (`STAT_MAX`) | `__u32` index (`enum stat_idx`) | `__u64` counter | XDP program (atomic add) | user space |
+| `stats` | `ARRAY`, 13 entries (`STAT_MAX`) | `__u32` index (`enum stat_idx`) | `__u64` counter | XDP program (atomic add) | user space |
 | `src_rules` | `LPM_TRIE`, ≤1024 entries, `BPF_F_NO_PREALLOC` | `{__u32 prefixlen (host order); __u32 addr (network order)}` | `__u32` action: 0 PASS, 1 DROP | user space | XDP program |
 | `port_rules` | `HASH`, ≤1024 entries | `{__u8 proto; __u8 pad=0; __u16 dport (network order)}` | `__u32` action | user space | XDP program |
 | `conntrack` | `LRU_HASH`, 65,536 entries | `ct_key` (16 B): normalised `{addr_lo, addr_hi, port_lo, port_hi, proto, pad[3]}`, network order | `ct_entry` (40 B): created/last-seen ns, packets per direction, packed `state` (TCP state + FIN bits, CAS-updated), `orig_is_lo` | XDP + TC programs | user space (`fw ct`) |
@@ -109,9 +110,9 @@ connection the host opens on egress is recognised when replies arrive at XDP.
 `stats` indices: 0 non-IPv4, 1 TCP, 2 UDP, 3 ICMP, 4 other L4, 5 malformed,
 6 dropped, 7 non-first fragment, 8 conntrack entries created,
 9 TCP with no connection (dropped), 10 entries expired, 11 IPv6 dropped by
-policy.
+policy, 12 connections adopted (loose pickup).
 
-| `config` | `ARRAY`, `CFG_MAX` (1) entries | `__u32` index (`enum cfg_idx`) | `__u32` setting. `CFG_IPV6_ALLOW`: 0 drop (default), 1 pass | user space (`fw set`) | XDP program |
+| `config` | `ARRAY`, `CFG_MAX` (2) entries | `__u32` index (`enum cfg_idx`) | `__u32` setting. `CFG_IPV6_ALLOW`: 0 drop (default), 1 pass. `CFG_CT_LOOSE`: 0 strict pickup (default), 1 loose | user space (`fw set`) | XDP + TC programs |
 
 Every `config` setting is defined so that **0 is the safe value**: a fresh
 array map is zero-filled, so the firewall fails closed even if `fw` never
@@ -139,8 +140,11 @@ Changing it requires a reload.
   XDP, egress via TC. Each entry follows a flags-only TCP state machine:
   SYN_SENT → SYN_RECV → ESTABLISHED → FIN_WAIT → CLOSED (RST → CLOSED).
 - **Stateful policy (inbound TCP):** pass if the packet belongs to a live
-  connection or is a SYN without ACK; otherwise drop (`ct_invalid`). Strict
-  pickup: connections older than the current table are not adopted.
+  connection or is a SYN without ACK; otherwise drop (`ct_invalid`).
+- **Pickup:** strict by default (connections older than the current table
+  are not adopted). `fw set pickup loose`: an ACK without SYN/RST of an
+  unknown connection creates an ESTABLISHED entry (`ct_adopted`), on either
+  hook.
 - **Timeouts:** idle limit per state (half-open 30 s, established 1 h,
   FIN_WAIT 60 s, CLOSED 10 s), enforced lazily on lookup; LRU bounds memory.
 - Egress (TC) only observes; it never drops.

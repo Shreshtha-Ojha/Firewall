@@ -14,13 +14,14 @@ iptables and nftables.
 | 3 | Stateless rules in BPF maps | Done (CIDR source + TCP/UDP port rules) |
 | 4 | User-space control CLI | Done (`load/unload/stats/add/del/list/ct`) |
 | 5 | Connection tracking | Done (both directions, TCP state machine, enforcement, per-state timeouts) |
+| 5.5 | Hardening: debug flag, IPv6 policy, loose pickup, automated tests | Done (`sudo tests/run.sh`: 90/90) |
 | 6 | SYN-flood mitigation + rate limiting | — |
 | 7 | Live web dashboard | — |
 | 8 | Attack demo | — |
 | 9 | Benchmarks vs iptables/nftables | — |
 | 10 | Report, diagrams, demo video | — |
 
-### Next session: fix known weak points before milestone 6
+### Known weak points (all fixed in milestone 5.5, 2026-11-29)
 1. ~~UDP is unfiltered~~: UDP parsing + port rules done and tested (2026-11-29).
 2. ~~`fw del` not implemented~~: done and tested (2026-11-29).
 3. ~~Milestone 5 step 4 is untested~~: all five checks of the
@@ -31,11 +32,11 @@ iptables and nftables.
 5. ~~IPv6 bypasses the firewall~~: IPv6 now dropped by default; ARP still
    passes; `fw set ipv6 pass` allows it at runtime (done and tested
    2026-11-29; see [milestone 5.5](docs/milestones/05.5-hardening.md)).
-6. **No automated tests.** Add `tests/run.sh`: set up the network, load the
-   firewall, send specific packets (hping3/scapy), assert stats counters.
-7. **Strict pickup kills existing connections** on `fw load`. Harmless on veth;
-   on a real interface it would cut an SSH session. Add an optional loose
-   pickup mode.
+6. ~~No automated tests~~: `sudo tests/run.sh`, 16 sections, ~90 checks
+   (2026-11-29).
+7. ~~Strict pickup kills existing connections~~: `fw set pickup loose`
+   adopts mid-stream connections at runtime; strict stays the default
+   (2026-11-29, tested by `tests/run.sh`).
 
 ## Requirements
 
@@ -69,10 +70,21 @@ sudo ./fw add src 0.0.0.0/0 drop       # default-deny (longer prefixes override)
 sudo ./fw del src 10.0.0.0/24          # remove exactly that rule (the /32 stays)
 sudo ./fw del port tcp 22
 sudo ./fw set ipv6 pass                # IPv6 is dropped by default (no IPv6 parser); allow it uninspected
+sudo ./fw set pickup loose             # adopt connections opened before fw load (default: strict)
 sudo ./fw list
-sudo ./fw stats   # non_ipv4 tcp udp icmp other_l4 malformed dropped fragment ct_new ct_invalid ct_expired ipv6_dropped
+sudo ./fw stats   # non_ipv4 tcp udp icmp other_l4 malformed dropped fragment ct_new ct_invalid ct_expired ipv6_dropped ct_adopted
 sudo ./fw ct      # tracked TCP connections: state, packets, age, idle, ttl
 ```
+
+## Testing
+
+```bash
+make                  # as your user
+sudo tests/run.sh     # ~40 s: recreates the network, sends known packets, checks counters
+```
+Exit code 0 = everything passed. On failure it prints which counters moved
+instead; see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+Coverage is listed in [milestone 5.5, step 4](docs/milestones/05.5-hardening.md#step-4-automated-end-to-end-tests).
 
 ## Documentation
 

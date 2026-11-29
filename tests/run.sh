@@ -1,0 +1,393 @@
+#!/usr/bin/env bash
+# Automated end-to-end tests for the XDP firewall.
+#
+#   make                  # build first, as your normal user
+#   sudo tests/run.sh     # recreates the test network, loads the firewall,
+#                         # sends specific packets and checks the counters
+#
+# Each test does: snapshot `fw stats` -> send known packets -> snapshot again
+# -> assert the counter DELTAS (e.g. "tcp +3, ct_invalid +3"). Every drop
+# exit in xdp_fw.c bumps its own counter, so the deltas prove which path a
+# packet took. On a failure, all counters that moved are printed, plus the
+# output of the failing command, so you can see what happened instead.
+#
+# Counters that background traffic can move on their own (IPv6 neighbour
+# discovery: non_ipv4, ipv6_dropped) are only checked with ">=".
+#
+# Exit code: 0 if every check passed, 1 otherwise. Takes about 40 seconds
+# (the timeout test must wait out the 10 s CLOSED timeout).
+#
+# WARNING: recreates veth0/veth1 and the "test" netns, and unloads/reloads
+# the firewall several times (rules are lost).
+set -uo pipefail          # no -e: a failing check must not abort the run
+
+cd "$(dirname "$0")/.."   # repo root, so ./fw and setup_net.sh resolve
+FW=./fw
+NSX=(ip netns exec test)  # run a command inside the netns
+IF=veth0
+
+# ---------------------------------------------------------------------------
+# Output helpers
+# ---------------------------------------------------------------------------
+if [[ -t 1 ]]; then G=$'\e[32m' R=$'\e[31m' Y=$'\e[33m' B=$'\e[1m' N=$'\e[0m'
+else G= R= Y= B= N=; fi
+PASSED=0 FAILED=0 SKIPPED=0
+FAILED_NAMES=()
+SECTION=""
+
+section() { SECTION=$1; printf '\n%s%s%s\n' "$B" "$1" "$N"; }
+pass()    { PASSED=$((PASSED + 1)); printf '  %sPASS%s  %s\n' "$G" "$N" "$1"; }
+fail()    { FAILED=$((FAILED + 1)); FAILED_NAMES+=("$SECTION: $1")
+            printf '  %sFAIL%s  %s\n' "$R" "$N" "$1"; }
+skip()    { SKIPPED=$((SKIPPED + 1)); printf '  %sSKIP%s  %s\n' "$Y" "$N" "$1"; }
+die()     { printf '%serror:%s %s\n' "$R" "$N" "$1" >&2; exit 2; }
+indent()  { sed 's/^/        | /'; }
+
+# check DESC CMD...   : pass if CMD exits 0. On failure, show its output.
+check() {
+    local desc=$1; shift
+    if "$@" >"$TMP/cmd.out" 2>&1; then pass "$desc"
+    else fail "$desc"; tail -n 15 "$TMP/cmd.out" | indent; fi
+}
+
+# check_exit DESC WANT CMD... : pass if CMD exits with status WANT.
+check_exit() {
+    local desc=$1 want=$2; shift 2
+    "$@" >"$TMP/cmd.out" 2>&1
+    local rc=$?
+    if ((rc == want)); then pass "$desc (exit $rc)"
+    else fail "$desc (exit $rc, want $want)"; tail -n 15 "$TMP/cmd.out" | indent; fi
+}
+
+# ---------------------------------------------------------------------------
+# Counter deltas
+# ---------------------------------------------------------------------------
+begin()  { "$FW" stats >"$TMP/before" || die "fw stats failed"; }
+finish() { "$FW" stats >"$TMP/after"  || die "fw stats failed"; DELTAS_SHOWN=0; }
+
+val() { awk -v k="$1" '$1 == k { print $2; f = 1 } END { if (!f) print "NA" }' "$2"; }
+
+show_deltas() {
+    ((DELTAS_SHOWN)) && return
+    DELTAS_SHOWN=1
+    echo "        counters that moved in this step:"
+    paste "$TMP/before" "$TMP/after" |
+        awk '{ d = $4 - $2; if (d) printf "        | %-13s +%d\n", $1, d }'
+}
+
+# expect COUNTER OP N : OP is = or >= ; compares (after - before) with N.
+expect() {
+    local name=$1 op=$2 want=$3 b a d ok
+    b=$(val "$name" "$TMP/before"); a=$(val "$name" "$TMP/after")
+    if [[ $b == NA || $a == NA ]]; then fail "counter '$name' not in fw stats"; return; fi
+    d=$((a - b))
+    case $op in
+        "=")  ok=$((d == want)) ;;
+        ">=") ok=$((d >= want)) ;;
+        *)    die "bad op $op" ;;
+    esac
+    if ((ok)); then pass "$name +$d (want $op $want)"
+    else fail "$name +$d (want $op $want)"; show_deltas; fi
+}
+
+# ---------------------------------------------------------------------------
+# Background processes: always wrapped in `timeout`, so nothing can hang the
+# run. timeout puts its command in its own process group and signals the
+# whole group, so killing the timeout PID also kills `sh -c` pipelines.
+# ---------------------------------------------------------------------------
+PIDS=()
+spawn() { "$@" </dev/null & PIDS+=($!); LAST_PID=$!; }
+
+cleanup() {
+    for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done
+    wait 2>/dev/null
+    "$FW" unload "$IF" >/dev/null 2>&1
+    rm -rf "$TMP"
+}
+
+reload() {   # reload [--debug] : fresh maps, default settings
+    "$FW" unload "$IF" >/dev/null 2>&1
+    "$FW" load "$IF" "$@" >"$TMP/load.out" 2>&1 || {
+        cat "$TMP/load.out" >&2; die "fw load $IF $* failed"; }
+}
+
+hp() { "${NSX[@]}" hping3 "$@" >/dev/null 2>&1; }   # hping3 from the netns
+
+# ---------------------------------------------------------------------------
+# Preconditions
+# ---------------------------------------------------------------------------
+[[ $EUID -eq 0 ]] || die "run as root: sudo $0"
+for t in hping3 nc python3 timeout ip tc ss; do
+    command -v "$t" >/dev/null || die "missing tool: $t"
+done
+# Host-side listener ports must be free. A leftover `nc -l 9000` from manual
+# testing would accept the test's connection instead of the test's own
+# listener: counters look right but the data check fails. (Ports inside the
+# netns are always free: setup_net.sh creates a fresh netns.)
+for p in 9000 9003 9004; do
+    if [[ -n $(ss -Hltn "sport = :$p") ]]; then
+        die "TCP port $p is already in use on the host (leftover 'nc -l'?):"$'\n'"$(ss -ltnp "sport = :$p")"$'\n'"stop it and rerun: sudo pkill -9 -f 'nc -l $p'  (-9: a job stopped with Ctrl-Z ignores plain kill until resumed; sudo: it may be root-owned)"
+    fi
+done
+[[ -x $FW ]] || die "./fw not built; run 'make' (as your user) first"
+for src in xdp_fw.c fw.c fw_common.h; do
+    [[ $FW -nt $src ]] || die "./fw is older than $src; run 'make' (as your user) first"
+done
+
+TMP=$(mktemp -d)
+trap cleanup EXIT
+
+printf '%sXDP firewall tests%s  (%s)\n' "$B" "$N" "$(date '+%F %T')"
+
+# ---------------------------------------------------------------------------
+section "1. setup: network, load, attachment"
+# ---------------------------------------------------------------------------
+./setup_net.sh >"$TMP/setup.out" 2>&1 || { cat "$TMP/setup.out"; die "setup_net.sh failed"; }
+grep -q warning "$TMP/setup.out" && HAVE_V6=0 || HAVE_V6=1
+reload
+HOST_MAC=$(cat /sys/class/net/$IF/address)
+
+check "XDP program attached in generic mode" sh -c "ip link show $IF | grep -q xdpgeneric"
+check "TC egress filter attached"             sh -c "tc filter show dev $IF egress | grep -q tc_egress"
+for m in stats src_rules port_rules conntrack config; do
+    check "map pinned: $m" test -e /sys/fs/bpf/xdp_fw/$m
+done
+check "default: ipv6 drop"     sh -c "$FW list | grep -Eq '^  ipv6 +drop'"
+check "default: pickup strict" sh -c "$FW list | grep -Eq '^  pickup +strict'"
+
+# ---------------------------------------------------------------------------
+section "2. ICMP and ARP pass"
+# ---------------------------------------------------------------------------
+begin
+check "ping 10.0.0.2 (needs ARP too)" ping -c2 -W1 -i0.2 10.0.0.2
+finish
+expect icmp = 2
+expect dropped = 0
+
+# ---------------------------------------------------------------------------
+section "3. inbound TCP connection (netns -> host:9000)"
+# ---------------------------------------------------------------------------
+begin
+spawn timeout 5 nc -l 9000 >"$TMP/in.txt"; L=$LAST_PID
+sleep 0.3
+"${NSX[@]}" timeout 4 sh -c 'echo hi | nc -N 10.0.0.1 9000' >/dev/null 2>&1
+wait "$L" 2>/dev/null
+finish
+check "data arrived" grep -qx hi "$TMP/in.txt"
+expect ct_new = 1
+expect ct_invalid = 0
+expect tcp ">=" 4
+check "fw ct shows 10.0.0.2:* -> 10.0.0.1:9000" \
+    sh -c "$FW ct | grep -Eq '10\.0\.0\.2:[0-9]+ +-> +10\.0\.0\.1:9000'"
+
+# ---------------------------------------------------------------------------
+section "4. outbound TCP connection (host -> netns:9001), tracked by TC egress"
+# ---------------------------------------------------------------------------
+begin
+spawn "${NSX[@]}" timeout 5 nc -l 9001 >"$TMP/out.txt"; L=$LAST_PID
+sleep 0.3
+timeout 4 sh -c 'echo hi | nc -N 10.0.0.2 9001' >/dev/null 2>&1
+wait "$L" 2>/dev/null
+finish
+check "data arrived" grep -qx hi "$TMP/out.txt"
+expect ct_new = 1
+expect ct_invalid = 0
+check "fw ct shows 10.0.0.1:* -> 10.0.0.2:9001" \
+    sh -c "$FW ct | grep -Eq '10\.0\.0\.1:[0-9]+ +-> +10\.0\.0\.2:9001'"
+
+# ---------------------------------------------------------------------------
+section "5. stray ACKs (ACK scan) are dropped"
+# ---------------------------------------------------------------------------
+begin
+hp -A -c 3 -i u100000 -p 9000 10.0.0.1
+finish
+expect tcp = 3
+expect ct_invalid = 3
+expect ct_new = 0
+
+# ---------------------------------------------------------------------------
+section "6. bare SYN to a closed port creates an entry (host RST -> CLOSED)"
+# ---------------------------------------------------------------------------
+begin
+hp -S -c 1 -s 40000 -k -p 9002 10.0.0.1
+T_CLOSED=$SECONDS
+finish
+expect ct_new = 1
+expect ct_invalid = 0
+check "fw ct: 10.0.0.2:40000 -> 10.0.0.1:9002 CLOSED" \
+    sh -c "$FW ct | grep -Eq '10\.0\.0\.2:40000 +-> +10\.0\.0\.1:9002 +CLOSED'"
+
+# ---------------------------------------------------------------------------
+section "7. source rules (LPM): drop, pass exception, exact-match delete"
+# ---------------------------------------------------------------------------
+check "add src 10.0.0.2 drop" "$FW" add src 10.0.0.2 drop
+begin
+check_exit "ping 10.0.0.2 fails" 1 ping -c2 -W1 -i0.2 10.0.0.2
+finish
+expect dropped = 2
+expect icmp = 0          # source rules run before the protocol switch
+check "del src 10.0.0.2" "$FW" del src 10.0.0.2
+
+check "add src 10.0.0.0/24 drop" "$FW" add src 10.0.0.0/24 drop
+check "add src 10.0.0.2/32 pass" "$FW" add src 10.0.0.2/32 pass
+begin
+check "ping 10.0.0.2 works (longest prefix /32 pass wins)" ping -c2 -W1 -i0.2 10.0.0.2
+finish
+expect dropped = 0
+check "del src 10.0.0.0/24" "$FW" del src 10.0.0.0/24
+check "/32 survives deleting the /24" sh -c "$FW list | grep -q '10.0.0.2/32 -> pass'"
+check "/24 is gone" sh -c "! $FW list | grep -q '10.0.0.0/24'"
+check "del src 10.0.0.2/32" "$FW" del src 10.0.0.2/32
+
+# ---------------------------------------------------------------------------
+section "8. TCP port rule"
+# ---------------------------------------------------------------------------
+check "add port tcp 9000 drop" "$FW" add port tcp 9000 drop
+begin
+hp -S -c 1 -p 9000 10.0.0.1
+finish
+expect tcp = 1
+expect dropped = 1
+expect ct_new = 0        # dropped packets must not create state
+check "del port tcp 9000" "$FW" del port tcp 9000
+check_exit "del it again: no such rule" 1 "$FW" del port tcp 9000
+
+# ---------------------------------------------------------------------------
+section "9. UDP port rule"
+# ---------------------------------------------------------------------------
+check "add port udp 9001 drop" "$FW" add port udp 9001 drop
+begin
+hp -2 -c 1 -p 9001 10.0.0.1
+finish
+expect udp = 1
+expect dropped = 1
+begin
+hp -2 -c 1 -p 9002 10.0.0.1
+finish
+expect udp = 1
+expect dropped = 0
+check "del port udp 9001" "$FW" del port udp 9001
+
+# ---------------------------------------------------------------------------
+section "10. malformed packets and fragments (hand-crafted frames)"
+# ---------------------------------------------------------------------------
+for k in short_tcp bad_ihl; do
+    begin
+    check "send $k" "${NSX[@]}" python3 tests/craft.py veth1 "$k" "$HOST_MAC"
+    finish
+    expect malformed = 1
+    expect tcp = 0
+done
+begin
+check "send fragment" "${NSX[@]}" python3 tests/craft.py veth1 fragment "$HOST_MAC"
+finish
+expect fragment = 1
+expect malformed = 0     # later fragments carry no TCP header to check
+
+# ---------------------------------------------------------------------------
+section "11. IPv6 policy"
+# ---------------------------------------------------------------------------
+if ((HAVE_V6)); then
+    begin
+    check_exit "ping -6 fd00::2 fails (default drop)" 1 ping -6 -c2 -W1 -i0.2 fd00::2
+    finish
+    expect ipv6_dropped ">=" 1
+    check "set ipv6 pass" "$FW" set ipv6 pass
+    check "ping -6 fd00::2 works" ping -6 -c2 -W2 -i0.2 fd00::2
+    check "set ipv6 drop" "$FW" set ipv6 drop
+    check_exit "ping -6 fails again" 1 ping -6 -c2 -W1 -i0.2 fd00::2
+else
+    skip "IPv6 disabled on this system (setup_net.sh warned)"
+fi
+
+# ---------------------------------------------------------------------------
+section "12. CLI argument handling"
+# ---------------------------------------------------------------------------
+check_exit "del missing src rule"   1 "$FW" del src 10.9.9.9
+check_exit "bad prefix length"      2 "$FW" add src 10.0.0.0/33 drop
+check_exit "bad port"               2 "$FW" add port tcp 70000 drop
+check_exit "bad protocol"           2 "$FW" add port icmp 1 drop
+check_exit "bad setting value"      2 "$FW" set ipv6 maybe
+check_exit "unknown setting"        2 "$FW" set foo pass
+check_exit "unknown load option"    2 "$FW" load "$IF" --verbose
+check "firewall still attached after the rejected load" \
+    sh -c "ip link show $IF | grep -q xdpgeneric"
+
+# ---------------------------------------------------------------------------
+section "13. idle timeout: expired entry is removed lazily"
+# ---------------------------------------------------------------------------
+# The CLOSED entry from section 6 expires 10 s after its last packet.
+wait_s=$((T_CLOSED + 11 - SECONDS))
+((wait_s > 0)) && { echo "        (waiting ${wait_s}s for the CLOSED timeout)"; sleep "$wait_s"; }
+check "fw ct marks it (expired)" \
+    sh -c "$FW ct | grep -E '10\.0\.0\.2:40000 +-> +10\.0\.0\.1:9002' | grep -q expired"
+begin
+hp -A -c 1 -s 40000 -k -p 9002 10.0.0.1     # same 4-tuple, not a SYN
+finish
+expect ct_expired = 1
+expect ct_invalid = 1
+check "entry is gone" \
+    sh -c "! $FW ct | grep -Eq '10\.0\.0\.2:40000 +-> +10\.0\.0\.1:9002'"
+
+# ---------------------------------------------------------------------------
+section "14. strict pickup: a reload breaks an open connection"
+# ---------------------------------------------------------------------------
+spawn timeout 8 nc -l 9003 >"$TMP/strict.txt"; L=$LAST_PID
+sleep 0.3
+spawn "${NSX[@]}" timeout 8 sh -c '(sleep 2; echo late) | nc -N 10.0.0.1 9003'; C=$LAST_PID
+sleep 0.7                      # connection is ESTABLISHED, no data yet
+reload                         # fresh, empty conntrack table
+begin
+sleep 3                        # "late" is sent at ~2 s, then retransmitted
+finish
+check "data did NOT arrive" test ! -s "$TMP/strict.txt"
+expect ct_invalid ">=" 1
+expect ct_adopted = 0
+kill "$L" "$C" 2>/dev/null; wait "$L" "$C" 2>/dev/null
+
+# ---------------------------------------------------------------------------
+section "15. loose pickup: the same scenario survives a reload"
+# ---------------------------------------------------------------------------
+spawn timeout 8 nc -l 9004 >"$TMP/loose.txt"; L=$LAST_PID
+sleep 0.3
+spawn "${NSX[@]}" timeout 8 sh -c '(sleep 2; echo late) | nc -N 10.0.0.1 9004'; C=$LAST_PID
+sleep 0.7
+reload
+check "set pickup loose" "$FW" set pickup loose
+begin
+wait "$L" 2>/dev/null          # listener exits when the client closes
+finish
+check "data arrived after the reload" grep -qx late "$TMP/loose.txt"
+expect ct_adopted ">=" 1
+expect ct_invalid = 0
+kill "$C" 2>/dev/null; wait "$C" 2>/dev/null
+
+begin
+hp -A -c 1 -p 9000 10.0.0.1    # the price: an ACK scan now creates state
+finish
+expect ct_adopted = 1
+expect ct_invalid = 0
+
+# ---------------------------------------------------------------------------
+section "16. debug flag: tracing code removed unless --debug"
+# ---------------------------------------------------------------------------
+if command -v bpftool >/dev/null; then
+    reload
+    check "no --debug: 0 trace calls in the loaded program" sh -c "[ \$(bpftool prog dump xlated name xdp_fw | grep -c trace_vprintk) -eq 0 ]"
+    reload --debug
+    check "--debug: 2 trace calls"                         sh -c "[ \$(bpftool prog dump xlated name xdp_fw | grep -c trace_vprintk) -eq 2 ]"
+    reload
+else
+    skip "bpftool not in root's PATH"
+fi
+
+# ---------------------------------------------------------------------------
+printf '\n%s%d passed, %d failed, %d skipped%s  (%ds)\n' \
+    "$B" "$PASSED" "$FAILED" "$SKIPPED" "$N" "$SECONDS"
+if ((FAILED)); then
+    printf '%sFailed checks:%s\n' "$R" "$N"
+    printf '  - %s\n' "${FAILED_NAMES[@]}"
+    echo "See docs/TROUBLESHOOTING.md (section 3: reading counter deltas)."
+    exit 1
+fi
+exit 0

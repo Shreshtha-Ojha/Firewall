@@ -42,3 +42,6 @@
 | 2026-11-29 | Add `docs/TROUBLESHOOTING.md`, organised by symptom, with counter-to-code mapping | Each drop exit bumps a distinct counter, so counters + tcpdump locate any failure; one place to look instead of searching every milestone's "Problems hit" |
 | 2026-11-29 | Per-packet tracing behind a `.rodata` flag set by `fw load --debug` | Verifier removes dead branches on frozen constants: zero cost when off, no rebuild to switch; trade-off is a reload to toggle |
 | 2026-11-29 | Drop IPv6 by default; runtime override `fw set ipv6 pass` via a pinned `config` array map with "0 = safe" (`CFG_IPV6_ALLOW`) semantics | No IPv6 parser, so passing it bypassed every rule; zero-filled map fails closed; runtime switch keeps rules and connections |
+| 2026-11-29 | Optional loose pickup (`fw set pickup loose`, `CFG_CT_LOOSE`), strict default; adopt only ACK without SYN/RST, as ESTABLISHED; own counter `ct_adopted` | Survive reloads when needed without opening ACK scans by default |
+| 2026-11-29 | `fw set` is table-driven (`settings[]`), value 0 = safe word | One code path for all runtime settings |
+| 2026-11-29 | End-to-end test suite `tests/run.sh` asserting counter deltas; `tests/craft.py` for malformed frames; refuses stale `./fw` | One command to check every path; deltas show which check decided; no root-owned build files |

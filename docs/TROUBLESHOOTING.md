@@ -1,6 +1,9 @@
 # Troubleshooting and debugging guide
 
-_Current as of milestone 5.5 step 2 (IPv6 policy). Update this file whenever a new error
+_Current as of milestone 5.5 steps 3–4 (loose pickup, automated tests).
+**First thing to run when something seems broken: `sudo tests/run.sh`.** It
+checks every path below and prints the counters that moved when a check
+fails (see section 10). Update this file whenever a new error
 is hit or a new component is added._
 
 This guide is organised by **symptom**: find what you see, then follow the
@@ -18,6 +21,7 @@ Contents
 7. [CLI (`fw`) errors](#7-cli-fw-errors)
 8. [Debugging techniques](#8-debugging-techniques)
 9. [Full manual reset](#9-full-manual-reset)
+10. [When `tests/run.sh` fails](#10-when-testsrunsh-fails)
 
 ---
 
@@ -85,6 +89,7 @@ flowchart TD
     T -- yes, tcp++ --> TR{port_rules tcp dport = drop?}
     TR -- yes --> D3[DROP<br/>dropped++]
     TR -- no --> CT{ct_track:<br/>live entry, or SYN without ACK?}
+    CT -- no, but loose pickup<br/>and ACK w/o SYN/RST --> AD[PASS, adopted<br/>ct_adopted++]
     CT -- no --> X[DROP<br/>ct_invalid++]
     CT -- yes --> TP[PASS]
 ```
@@ -124,6 +129,7 @@ until `fw unload` (which deletes the map).
 | `ct_new` | A conntrack entry was created (XDP or TC) | One per connection. Climbing fast with few real connections = SYN flood (milestone 6) |
 | `ct_invalid` | Inbound TCP with no live entry and not a bare SYN | See [6.2](#62-tcp-connections-hang-or-get-reset-ct_invalid-rises) |
 | `ct_expired` | A lookup found an entry idle past its timeout (deleted) | Normal over time. High right after long idle periods |
+| `ct_adopted` | Loose pickup created an entry from a mid-stream ACK | Only moves after `fw set pickup loose`. Rising steadily while loose = ACK-scan probes are getting in; switch back to `strict` |
 | `ipv6_dropped` | IPv6 frame dropped by the IPv6 policy (default drop) | Expected: the kernel sends IPv6 neighbour/router discovery by itself. If IPv6 *should* work, `fw set ipv6 pass` |
 
 **Technique: diff the counters around one action.** Run `fw stats`, do *one*
@@ -260,7 +266,7 @@ Possible causes:
 
 | Cause | How to recognise it | Fix |
 |---|---|---|
-| **Strict pickup after a reload.** The connection was open before `fw load`, so the table has no entry for it | Only connections that survived a reload fail; new ones work | Expected behaviour (see milestone 5). Reconnect. Loose pickup is a planned option |
+| **Strict pickup after a reload.** The connection was open before `fw load`, so the table has no entry for it | Only connections that survived a reload fail; new ones work | Expected in strict mode (the default). Reconnect, or `sudo ./fw set pickup loose` right after `fw load` so old connections are adopted (`ct_adopted` rises), then back to `strict` |
 | **Entry expired.** Idle longer than its state's timeout (half-open 30 s, established 1 h, FIN_WAIT 60 s, CLOSED 10 s) | `ct_expired` rose too; `fw ct` showed the entry `(expired)` before | Expected. Raise the timeout in `fw_common.h` if it was too short |
 | **TC egress program not attached.** The host's own SYN isn't recorded, so the server's SYN-ACK arrives with no entry | **Outbound** connections from the host fail, inbound ones work; `tc filter show dev veth0 egress` is empty | `fw unload` + `fw load` |
 | **Entry evicted by the LRU.** Table full (65,536 entries) | Happens only under flood; `fw ct` shows ~65,536 connections | Expected under attack; milestone 6 adds SYN-flood mitigation |
@@ -314,7 +320,7 @@ tracked; ICMP is only counted.
 By design: IPv6 is **dropped by default**, because the firewall can't parse
 IPv6, so passing it would skip every rule. This includes ICMPv6 neighbour
 discovery, so even `ping -6` to a directly connected neighbour fails.
-- Check: `sudo ./fw list` shows `ipv6 policy: drop`.
+- Check: `sudo ./fw list` shows `ipv6    drop` under `settings:`.
 - Fix (if you need IPv6): `sudo ./fw set ipv6 pass`. Takes effect on the next
   packet; IPv6 is then passed **without any inspection** (no rules, no
   conntrack).
@@ -323,7 +329,7 @@ discovery, so even `ping -6` to a directly connected neighbour fails.
 - The policy is reset to drop by `fw unload` + `fw load` (fresh `config` map).
 
 ### 6.7b IPv6 still works although the policy is drop
-1. `sudo ./fw list`: is it really `drop`?
+1. `sudo ./fw list`: is `ipv6` really `drop` under `settings:`?
 2. Is the traffic going through veth0? `ping -6 ::1` uses `lo`.
 3. Is it *outgoing*? XDP only sees inbound frames. The host's own IPv6
    packets leave freely; only the replies are dropped.
@@ -352,8 +358,9 @@ discovery, so even `ping -6` to a directly connected neighbour fails.
 | `no such rule: ...` | 1 | `fw del` key not present (exact match) |
 | `cannot open /sys/fs/bpf/...` + hint | 1 | Not root, or not loaded (see section 5) |
 | `iteration failed: ...` | 0 | Listing aborted early; rare. Rerun |
-| `ipv6 policy: drop` / `pass` | 0 | `fw set ipv6` succeeded |
-| `usage: fw set ipv6 <drop\|pass>` | 2 | Unknown setting or value |
+| `ipv6: drop` / `pickup: loose` ... | 0 | `fw set` succeeded |
+| `invalid value 'x' for ipv6 (drop\|pass)` | 2 | Known setting, wrong word |
+| `usage: fw set ...` | 2 | Unknown setting name |
 
 ---
 
@@ -446,3 +453,47 @@ make && sudo ./fw load veth0
 `setup_net.sh` deletes and recreates the veth pair, which by itself
 detaches every program on it. The pinned maps live on bpffs, not on the
 interface, so the `rm` (or `fw unload`) is still needed.
+
+---
+
+## 10. When `tests/run.sh` fails
+
+**It refuses to start:**
+
+| Message | Fix |
+|---|---|
+| `run as root: sudo tests/run.sh` | Use sudo |
+| `missing tool: X` | `sudo apt install hping3` / `netcat-openbsd` / ... |
+| `./fw is older than xdp_fw.c; run 'make'` | `make` as your user, then rerun. (It won't build as root, so the repo doesn't end up with root-owned files) |
+| `TCP port 9000 is already in use on the host` | A leftover listener from manual testing; the message shows its PID. `sudo pkill -9 -f 'nc -l 9000'`. Plain `pkill`/`kill` isn't enough for a job **stopped** with Ctrl-Z (`jobs` shows `Stopped`): SIGTERM stays pending until the process resumes, while SIGKILL (`-9`) can't be blocked. `sudo` because a listener started with `sudo` (e.g. in the netns) is root-owned |
+| `setup_net.sh failed` | Its output is printed; usually a leftover netns or interface. `sudo ./setup_net.sh down`, then rerun |
+| `fw load veth0 failed` | The load error is printed; see section 5 |
+
+**A check fails.** Each failure shows evidence right under it:
+- **Counter check** (`FAIL  ct_invalid +0 (want = 3)`): followed by *every
+  counter that moved in that step*. Compare with the decision path in
+  section 2. Example: if `tcp +3` moved but `ct_invalid` didn't, the packets
+  were parsed as TCP but conntrack let them through. Look at `ct_track()`'s
+  `unknown:` branch, and check `fw list` for `pickup loose` left on.
+- **Command check** (`FAIL  data arrived`): followed by the command's last
+  15 output lines.
+
+Then reproduce that one section by hand. Every section in `tests/run.sh` is
+a short block of plain commands; copy it, replacing `hp` with
+`sudo ip netns exec test hping3`, and run it with `--debug` loaded
+(section 8.1) to see each packet.
+
+**Flaky failures** (pass on rerun):
+- `icmp +3 (want = 2)` or similar: some extra packet arrived during the
+  step. Most likely a leftover process from an earlier manual test
+  (`pgrep -a nc; pgrep -a hping3`).
+- Section 3/4/15 `data arrived` fails only occasionally: the listener wasn't
+  ready within 0.3 s on a heavily loaded machine. Rerun; if it persists,
+  raise the `sleep 0.3` in that section.
+- Section 13 (`(expired)`) depends on the 10 s CLOSED timeout. If
+  `CT_TIMEOUT_CLOSED_S` was changed in `fw_common.h`, adjust the wait.
+
+**Skipped sections:** 11 (IPv6) is skipped when `setup_net.sh` couldn't add
+IPv6 addresses; 16 (debug flag) when `bpftool` isn't in root's `PATH`
+(`sudo which bpftool`).
+

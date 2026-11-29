@@ -5,6 +5,13 @@ Alphabetical. Plain-English definitions of every term used in this project.
 **ACK scan** — Probing with bare TCP ACK packets to learn which ports a
 firewall filters; a stateful firewall drops them as belonging to no connection.
 
+**Adoption (conntrack)** — Creating a connection entry from a mid-stream
+packet in loose pickup mode, instead of from a SYN. Counted in `ct_adopted`.
+
+**AF_PACKET (raw socket)** — A socket type that sends and receives whole
+link-layer frames (Ethernet header included). The kernel adds nothing, so it
+can send frames a normal stack never would. Needs root.
+
 **ARP (Address Resolution Protocol)** — How a host finds the MAC (hardware)
 address for an IPv4 address on the local network. Must never be blocked by
 accident, or IPv4 stops working.
@@ -28,6 +35,10 @@ instruction set; v3 adds atomic compare-and-exchange and 32-bit jumps.
 
 **bpf_printk** — Debug helper that writes a line to the kernel trace buffer
 (`/sys/kernel/debug/tracing/trace_pipe`). Slow; debugging only.
+
+**BPF_PROG_TEST_RUN** — A `bpf()` command that runs a loaded program on a
+buffer you supply and returns its verdict, without any real network. Used
+for unit tests and micro-benchmarks.
 
 **bpffs (`/sys/fs/bpf`)** — Special filesystem whose files are references
 ("pins") to BPF maps, programs or links.
@@ -59,6 +70,9 @@ connection so later packets can be judged by the connection they belong to.
 
 **5-tuple** — (source IP, source port, destination IP, destination port,
 protocol): what identifies a connection.
+
+**Counter-delta test** — Snapshot the counters, send known packets, snapshot
+again and check the differences. Shows which code path handled the packets.
 
 **Dead-code elimination (verifier)** — When a branch condition is a known
 constant (e.g. a frozen `.rodata` value), the verifier only explores the
@@ -124,6 +138,9 @@ words (5–15 → 20–60 bytes).
 
 **Ingress / egress** — Incoming / outgoing traffic on an interface. XDP only
 handles ingress.
+
+**Internet checksum** — The 16-bit one's-complement sum used by IPv4, TCP
+and UDP headers to detect corruption (RFC 1071).
 
 **IPv6** — The successor to IPv4: 128-bit addresses (`fd00::1`), a fixed
 40-byte base header and optional extension headers chained before TCP/UDP.

@@ -11,6 +11,7 @@
 //   fw del src <a.b.c.d/len>
 //   fw del port <tcp|udp> <port>
 //   fw set ipv6 <drop|pass>               IPv6 policy (default drop), runtime
+//   fw set pickup <strict|loose>          conntrack pickup (default strict), runtime
 //   fw list
 //   fw conntrack                          (alias: fw ct)
 //
@@ -58,6 +59,7 @@ static const char *const stat_names[STAT_MAX] = {
     [STAT_CT_INVALID]= "ct_invalid",
     [STAT_CT_EXPIRED]= "ct_expired",
     [STAT_IPV6_DROPPED] = "ipv6_dropped",
+    [STAT_CT_ADOPTED]   = "ct_adopted",
 };
 
 static void pin_path(char *buf, size_t n, const char *map)
@@ -536,53 +538,85 @@ static int list_port_rules(void)
     return 0;
 }
 
-// Read one `config` entry. Returns 0 and fills *val, or prints and returns 1.
-static int config_get(__u32 idx, __u32 *val)
+// ---------------------------------------------------------------------------
+// Runtime settings (`config` map)
+// ---------------------------------------------------------------------------
+
+// One row per `fw set` setting. words[v] is the word for stored value v, so
+// words[0] is always the safe default (see enum cfg_idx).
+struct setting {
+    const char *name;
+    __u32       idx;
+    const char *words[2];
+    const char *note[2];        // extra text for `fw list`, per value
+};
+
+static const struct setting settings[] = {
+    { "ipv6",   CFG_IPV6_ALLOW, { "drop", "pass" },    { "", " (uninspected)" } },
+    { "pickup", CFG_CT_LOOSE,   { "strict", "loose" }, { "", " (mid-stream TCP adopted)" } },
+};
+#define N_SETTINGS (sizeof(settings) / sizeof(settings[0]))
+
+// fw set <name> <word>
+static int cmd_set(int argc, char **argv)
+{
+    for (size_t i = 0; argc == 2 && i < N_SETTINGS; i++) {
+        const struct setting *st = &settings[i];
+        if (strcmp(argv[0], st->name))
+            continue;
+        __u32 val;
+        if (!strcmp(argv[1], st->words[0]))      val = 0;
+        else if (!strcmp(argv[1], st->words[1])) val = 1;
+        else {
+            fprintf(stderr, "invalid value '%s' for %s (%s|%s)\n",
+                    argv[1], st->name, st->words[0], st->words[1]);
+            return 2;
+        }
+        int fd = open_pinned("config");
+        if (fd < 0)
+            return 1;
+        // Array maps always contain every index, so this is an overwrite
+        // (BPF_EXIST would work too; BPF_NOEXIST would always fail).
+        int err = bpf_map_update_elem(fd, &st->idx, &val, BPF_ANY);
+        if (err)
+            fprintf(stderr, "failed to update config: %s\n", strerror(errno));
+        else
+            printf("%s: %s\n", st->name, st->words[val]);
+        close(fd);
+        return err ? 1 : 0;
+    }
+    fprintf(stderr, "usage: fw set ipv6 <drop|pass>\n"
+                    "       fw set pickup <strict|loose>\n");
+    return 2;
+}
+
+static int list_settings(void)
 {
     int fd = open_pinned("config");
     if (fd < 0)
         return 1;
-    int err = bpf_map_lookup_elem(fd, &idx, val);
-    if (err)
-        fprintf(stderr, "failed to read config %u: %s\n", idx, strerror(errno));
-    close(fd);
-    return err ? 1 : 0;
-}
-
-// fw set ipv6 <drop|pass>
-static int cmd_set(int argc, char **argv)
-{
-    __u32 act;
-    if (argc == 2 && !strcmp(argv[0], "ipv6")) {
-        if (parse_action(argv[1], &act))
-            return 2;
-        int fd = open_pinned("config");
-        if (fd < 0)
-            return 1;
-        __u32 idx = CFG_IPV6_ALLOW, allow = (act == ACT_PASS);
-        // Array maps always contain every index, so this is an overwrite
-        // (BPF_EXIST would work too; BPF_NOEXIST would always fail).
-        int err = bpf_map_update_elem(fd, &idx, &allow, BPF_ANY);
-        if (err)
-            fprintf(stderr, "failed to update config: %s\n", strerror(errno));
-        else
-            printf("ipv6 policy: %s\n", action_name(act));
-        close(fd);
-        return err ? 1 : 0;
+    printf("settings:\n");
+    int rc = 0;
+    for (size_t i = 0; i < N_SETTINGS; i++) {
+        const struct setting *st = &settings[i];
+        __u32 val;
+        if (bpf_map_lookup_elem(fd, &st->idx, &val)) {
+            fprintf(stderr, "failed to read config %u: %s\n", st->idx, strerror(errno));
+            rc = 1;
+            continue;
+        }
+        printf("  %-7s %s%s\n", st->name, val <= 1 ? st->words[val] : "?",
+               val <= 1 ? st->note[val] : "");
     }
-    fprintf(stderr, "usage: fw set ipv6 <drop|pass>\n");
-    return 2;
+    close(fd);
+    return rc;
 }
 
 static int cmd_list(void)
 {
     int rc = list_src_rules();
     rc |= list_port_rules();
-    __u32 allow;
-    if (!config_get(CFG_IPV6_ALLOW, &allow))
-        printf("ipv6 policy: %s\n", allow ? "pass (uninspected)" : "drop");
-    else
-        rc = 1;
+    rc |= list_settings();
     return rc;
 }
 
@@ -674,9 +708,10 @@ static void usage(const char *prog)
             "  %s del src <a.b.c.d/len>\n"
             "  %s del port <tcp|udp> <port>\n"
             "  %s set ipv6 <drop|pass>\n"
+            "  %s set pickup <strict|loose>\n"
             "  %s list\n"
             "  %s conntrack | ct\n",
-            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv)

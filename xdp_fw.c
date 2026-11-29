@@ -9,6 +9,7 @@
 //      step 4: enforcement (drop TCP of unknown connections) + idle timeouts).
 //  - Weak-point fix: per-packet bpf_printk only when loaded with --debug.
 //  - Weak-point fix: IPv6 dropped by default (`config` map, `fw set ipv6`).
+//  - Weak-point fix: optional loose pickup (`fw set pickup loose`).
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/ip.h>
@@ -83,6 +84,13 @@ const volatile __u8 fw_debug = 0;
             bpf_printk(fmt, ##__VA_ARGS__); \
     } while (0)
 
+// Read a runtime setting. A missing entry reads as 0, the safe default.
+static __always_inline __u32 cfg_get(__u32 idx)
+{
+    __u32 *v = bpf_map_lookup_elem(&config, &idx);
+    return v ? *v : 0;
+}
+
 static __always_inline void count(__u32 idx)
 {
     __u64 *v = bpf_map_lookup_elem(&stats, &idx);
@@ -143,7 +151,9 @@ static __always_inline __u32 ct_next_state(__u32 cur, int dir_orig, __u8 f)
 // Existing, live flow: update last-seen time, per-direction packet counter,
 // and TCP state. Expired flow: delete it and treat the packet as unknown.
 // Unknown flow: create an entry only if this packet opens a connection
-// (SYN without ACK), so stray packets can't fill the table.
+// (SYN without ACK), so stray packets can't fill the table. In loose pickup
+// mode (CFG_CT_LOOSE), a mid-stream packet (ACK, no SYN/RST) also creates
+// one: the connection is adopted as ESTABLISHED.
 //
 // Returns 1 if the packet belongs to a tracked connection (existing or just
 // created), 0 if it belongs to none -- the caller decides what that means.
@@ -206,22 +216,38 @@ static __always_inline int ct_track(__u8 proto, __u32 saddr, __u16 sport,
         return 1;
     }
 
-unknown:
-    // Only a SYN without ACK may create an entry.
-    if (!(flags & CT_TCP_SYN) || (flags & CT_TCP_ACK))
+unknown:;
+    __u32 state;
+    __u32 stat;
+    if ((flags & CT_TCP_SYN) && !(flags & CT_TCP_ACK)) {
+        state = CT_SYN_SENT;                    // a new connection
+        stat  = STAT_CT_NEW;
+    } else if ((flags & CT_TCP_ACK) && !(flags & (CT_TCP_SYN | CT_TCP_RST)) &&
+               cfg_get(CFG_CT_LOOSE)) {
+        // Loose pickup: an ACK with no SYN/RST is mid-stream traffic of a
+        // connection we never saw open (e.g. one that existed before
+        // `fw load`). Adopt it as ESTABLISHED, then apply this packet's own
+        // flags so an adopting FIN+ACK lands in FIN_WAIT. We can't know who
+        // initiated it; the sender of this first packet is recorded as
+        // "orig". SYN-ACKs are not adopted: they answer a SYN, and a SYN we
+        // didn't see means the handshake isn't ours.
+        state = ct_next_state(CT_ESTABLISHED, 1, flags);
+        stat  = STAT_CT_ADOPTED;
+    } else {
         return 0;
+    }
 
     struct ct_entry new_e = {
         .created_ns   = now,
         .last_seen_ns = now,
         .pkts_orig    = 1,
-        .state        = CT_SYN_SENT,
+        .state        = state,
         .orig_is_lo   = src_is_lo,
     };
     // BPF_NOEXIST: if another CPU inserted the same flow a moment ago
     // (e.g. a retransmitted SYN), keep its entry rather than overwrite it.
     if (!bpf_map_update_elem(&conntrack, &key, &new_e, BPF_NOEXIST))
-        count(STAT_CT_NEW);
+        count(stat);
     // Even if the insert lost a race (another CPU created it first), the
     // connection is now tracked.
     return 1;
@@ -292,9 +318,7 @@ int xdp_fw(struct xdp_md *ctx)
         // bypass every rule and the conntrack policy. Drop it unless the
         // admin explicitly allowed it (`fw set ipv6 pass`).
         count(STAT_NON_IPV4);
-        __u32 k = CFG_IPV6_ALLOW;
-        __u32 *allow = bpf_map_lookup_elem(&config, &k);
-        if (allow && *allow)
+        if (cfg_get(CFG_IPV6_ALLOW))
             return XDP_PASS;
         count(STAT_IPV6_DROPPED);
         return XDP_DROP;

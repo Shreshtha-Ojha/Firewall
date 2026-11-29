@@ -19,6 +19,7 @@ enum stat_idx {
     STAT_CT_INVALID,    // TCP packet with no connection and not a new SYN (dropped)
     STAT_CT_EXPIRED,    // entries found idle past their timeout (deleted lazily)
     STAT_IPV6_DROPPED,  // IPv6 frames dropped by the IPv6 policy (default: drop)
+    STAT_CT_ADOPTED,    // mid-stream connections adopted in loose pickup mode
     STAT_MAX,
 };
 
@@ -27,6 +28,7 @@ enum stat_idx {
 // map) is the SAFE default: if nobody ever writes the map, we fail closed.
 enum cfg_idx {
     CFG_IPV6_ALLOW = 0, // 0 = drop IPv6 (default), 1 = pass it uninspected
+    CFG_CT_LOOSE,       // 0 = strict pickup (default), 1 = adopt mid-stream TCP
     CFG_MAX,
 };
 
