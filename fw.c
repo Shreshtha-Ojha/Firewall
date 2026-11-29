@@ -1,7 +1,9 @@
 // fw: user-space control tool for the XDP firewall.
 //
-//   fw load <ifname>     load, pin maps, attach xdp_fw (ingress, generic XDP)
-//                        and tc_egress (TC egress)
+//   fw load <ifname> [--debug]
+//                        load, pin maps, attach xdp_fw (ingress, generic XDP)
+//                        and tc_egress (TC egress). --debug: per-packet
+//                        bpf_printk tracing (trace_pipe); off = zero cost
 //   fw unload <ifname>   detach both and remove the pinned maps
 //   fw stats             print packet counters
 //   fw add src <a.b.c.d/len> <drop|pass>
@@ -127,7 +129,7 @@ static int tc_detach_egress(int ifindex, __u32 *prog_id)
     return bpf_tc_detach(&hook, &del);
 }
 
-static int cmd_load(const char *ifname)
+static int cmd_load(const char *ifname, int debug)
 {
     int ifindex = ifindex_of(ifname);
     if (!ifindex)
@@ -139,6 +141,10 @@ static int cmd_load(const char *ifname)
         fprintf(stderr, "failed to open BPF object: %s\n", strerror(errno));
         return 1;
     }
+
+    // Read-only globals (.rodata) can only be set between open and load:
+    // load creates the .rodata map, writes these values, and freezes it.
+    skel->rodata->fw_debug = debug ? 1 : 0;
 
     // Must happen between open and load: at load time libbpf either reuses
     // an existing compatible pinned map at this path or creates + pins one.
@@ -188,6 +194,8 @@ static int cmd_load(const char *ifname)
 
     printf("attached to %s: xdp_fw (ingress, generic XDP), tc_egress (TC egress); "
            "maps pinned in %s\n", ifname, PIN_DIR);
+    if (debug)
+        printf("debug tracing ON: sudo cat /sys/kernel/debug/tracing/trace_pipe\n");
     // Closing our fds is fine: the interface keeps both programs alive (XDP
     // attachment, TC filter) and the pins keep the maps alive.
     xdp_fw__destroy(skel);
@@ -612,7 +620,7 @@ static void usage(const char *prog)
 {
     fprintf(stderr,
             "usage:\n"
-            "  %s load <ifname>\n"
+            "  %s load <ifname> [--debug]\n"
             "  %s unload <ifname>\n"
             "  %s stats\n"
             "  %s add src <a.b.c.d/len> <drop|pass>\n"
@@ -627,7 +635,9 @@ static void usage(const char *prog)
 int main(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[1], "load"))
-        return cmd_load(argv[2]);
+        return cmd_load(argv[2], 0);
+    if (argc == 4 && !strcmp(argv[1], "load") && !strcmp(argv[3], "--debug"))
+        return cmd_load(argv[2], 1);
     if (argc == 3 && !strcmp(argv[1], "unload"))
         return cmd_unload(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "stats"))

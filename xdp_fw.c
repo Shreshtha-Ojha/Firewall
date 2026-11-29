@@ -7,6 +7,7 @@
 //      step 2: TC egress program records our outgoing packets too;
 //      step 3: TCP state machine, updated lock-free with compare-and-swap;
 //      step 4: enforcement (drop TCP of unknown connections) + idle timeouts).
+//  - Weak-point fix: per-packet bpf_printk only when loaded with --debug.
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/ip.h>
@@ -57,6 +58,21 @@ struct {
     __type(key, struct ct_key);
     __type(value, struct ct_entry);
 } conntrack SEC(".maps");
+
+// Debug tracing switch, set by `fw load <if> --debug` BEFORE the program is
+// loaded. `const volatile` puts it in .rodata, which libbpf freezes at load
+// time, so the verifier knows its exact value: with fw_debug == 0 every
+// `if (fw_debug)` branch is provably dead and is removed, so tracing costs
+// nothing when off. (`volatile` stops clang from folding the 0 at compile
+// time, which would make the switch impossible to flip from user space.)
+const volatile __u8 fw_debug = 0;
+
+// bpf_printk only when debugging. Output: /sys/kernel/debug/tracing/trace_pipe
+#define DBG(fmt, ...)                       \
+    do {                                    \
+        if (fw_debug)                       \
+            bpf_printk(fmt, ##__VA_ARGS__); \
+    } while (0)
 
 static __always_inline void count(__u32 idx)
 {
@@ -308,15 +324,20 @@ int xdp_fw(struct xdp_md *ctx)
         // Stateful policy: a TCP packet must belong to a known connection,
         // or be a SYN opening a new one. Anything else (stray ACK, unsolicited
         // SYN-ACK, RST/FIN for a connection that never existed) is dropped.
+        __u8 flags = tcp_flags_of(tcp);
         if (!ct_track(IPPROTO_TCP, ip->saddr, tcp->source, ip->daddr, tcp->dest,
-                      tcp_flags_of(tcp))) {
+                      flags)) {
             count(STAT_CT_INVALID);
+            // flags: CT_TCP_* bits (1 SYN, 2 ACK, 4 FIN, 8 RST)
+            DBG("ct_invalid %pI4:%u -> %pI4:%u flags=%x",
+                &ip->saddr, bpf_ntohs(tcp->source),
+                &ip->daddr, bpf_ntohs(tcp->dest), flags);
             return XDP_DROP;
         }
         // Ports are big-endian too; convert only for printing.
-        bpf_printk("tcp %pI4:%u -> %pI4:%u",
-                   &ip->saddr, bpf_ntohs(tcp->source),
-                   &ip->daddr, bpf_ntohs(tcp->dest));
+        DBG("tcp %pI4:%u -> %pI4:%u flags=%x",
+            &ip->saddr, bpf_ntohs(tcp->source),
+            &ip->daddr, bpf_ntohs(tcp->dest), flags);
         break;
     }
     case IPPROTO_UDP: {

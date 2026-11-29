@@ -25,8 +25,9 @@ iptables and nftables.
 2. ~~`fw del` not implemented~~: done and tested (2026-11-29).
 3. ~~Milestone 5 step 4 is untested~~: all five checks of the
    [step 4 test plan](docs/milestones/05-connection-tracking.md) passed (2026-11-29).
-4. **`bpf_printk` runs on every TCP packet.** Put it behind a debug flag or
-   remove it before any benchmark (milestone 9).
+4. ~~`bpf_printk` runs on every TCP packet~~: now only with
+   `fw load <if> --debug`; zero cost when off (done and tested 2026-11-29;
+   see [milestone 5.5](docs/milestones/05.5-hardening.md)).
 5. **IPv6 bypasses the firewall.** Non-IPv4 is passed so ARP works. Either drop
    IPv6 by default (keep ARP) or document it as a known limitation.
 6. **No automated tests.** Add `tests/run.sh`: set up the network, load the
@@ -46,6 +47,7 @@ iptables and nftables.
 sudo ./setup_net.sh            # veth0 (10.0.0.1) <-> veth1 (10.0.0.2, netns "test")
 make                           # builds xdp_fw.o, xdp_fw.skel.h, fw
 sudo ./fw load veth0           # attach XDP (ingress) + TC (egress), pin maps in /sys/fs/bpf/xdp_fw
+                               #   add --debug for per-packet tracing in trace_pipe
 sudo ./fw stats
 sudo ./fw unload veth0         # detach both and remove maps (rules are lost)
 ```
@@ -80,7 +82,8 @@ sudo ./fw ct      # tracked TCP connections: state, packets, age, idle, ttl
   [2](docs/milestones/02-packet-parsing.md) ·
   [3](docs/milestones/03-stateless-rules.md) ·
   [4](docs/milestones/04-control-cli.md) ·
-  [5](docs/milestones/05-connection-tracking.md)
+  [5](docs/milestones/05-connection-tracking.md) ·
+  [5.5](docs/milestones/05.5-hardening.md)
 
 ## Results
 

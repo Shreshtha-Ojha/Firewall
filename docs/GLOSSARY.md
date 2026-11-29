@@ -60,6 +60,10 @@ connection so later packets can be judged by the connection they belong to.
 **5-tuple** — (source IP, source port, destination IP, destination port,
 protocol): what identifies a connection.
 
+**Dead-code elimination (verifier)** — When a branch condition is a known
+constant (e.g. a frozen `.rodata` value), the verifier only explores the
+reachable side and removes the unreachable instructions before JIT.
+
 **Default allow / default deny** — What a firewall does with a packet that
 matches no rule: pass it (allow) or drop it (deny).
 
@@ -80,8 +84,17 @@ header; `frag_off` holds 3 flag bits and a 13-bit offset.
 **Exact match** — A lookup that only succeeds when every key byte equals a
 stored key (hash maps), as opposed to prefix/range matching.
 
+**Freeze (`BPF_MAP_FREEZE`)** — Makes a map permanently read-only from user
+space. libbpf freezes `.rodata` after load, which is what lets the verifier
+treat its values as constants.
+
 **Generic XDP (xdpgeneric / SKB mode)** — XDP run by the kernel after the
 `sk_buff` is created. Works everywhere; slower than native.
+
+**Global variable (BPF)** — A C global in a BPF program, stored in an internal
+map per section (`.bss`, `.data`, `.rodata`). User space accesses it through
+the skeleton (`skel->rodata->name`); `const volatile` makes it a
+load-time setting.
 
 **Hash map (`BPF_MAP_TYPE_HASH`)** — Map storing arbitrary keys with O(1)
 average lookup; only inserted keys use memory.

@@ -1,6 +1,6 @@
 # Troubleshooting and debugging guide
 
-_Current as of milestone 5 (complete). Update this file whenever a new error
+_Current as of milestone 5.5 step 1 (debug flag). Update this file whenever a new error
 is hit or a new component is added._
 
 This guide is organised by **symptom**: find what you see, then follow the
@@ -258,13 +258,14 @@ Possible causes:
 | **Entry evicted by the LRU.** Table full (65,536 entries) | Happens only under flood; `fw ct` shows ~65,536 connections | Expected under attack; milestone 6 adds SYN-flood mitigation |
 | **Port reuse after CLOSED.** A new connection on the same 4-tuple before the CLOSED entry expired | Rare; only with fixed source ports (e.g. `hping3 -s` with `-k`) | A fresh SYN restarts the entry (`CLOSED → SYN_SENT`); check the client actually sends a SYN |
 
-To see *which* packets were invalid, temporarily add to the drop branch in
-`xdp_fw.c`:
-```c
-bpf_printk("ct_invalid %pI4:%u -> %pI4:%u flags=%x", &ip->saddr,
-           bpf_ntohs(tcp->source), &ip->daddr, bpf_ntohs(tcp->dest),
-           tcp_flags_of(tcp));
+To see *which* packets were invalid, reload in debug mode and watch the
+trace pipe (section 8.1):
+```bash
+sudo ./fw unload veth0; sudo ./fw load veth0 --debug
+sudo cat /sys/kernel/debug/tracing/trace_pipe | grep ct_invalid
+# ct_invalid 10.0.0.2:40312 -> 10.0.0.1:9000 flags=2
 ```
+The reload empties the conntrack table, so reproduce the problem after it.
 `flags` uses `CT_TCP_*` from `fw_common.h`: `1` SYN, `2` ACK, `4` FIN, `8` RST.
 So `flags=2` is a bare ACK, `flags=3` a SYN-ACK.
 
@@ -338,12 +339,32 @@ that ARP keeps working. Planned fix: drop IPv6 by default, keep ARP.
 ```bash
 sudo cat /sys/kernel/debug/tracing/trace_pipe       # or /sys/kernel/tracing/trace_pipe
 ```
-Every `bpf_printk` call appears here, with CPU and timestamp. Currently the
-TCP pass path prints one line per packet. That's useful now, but too slow for
-benchmarks (it will go behind a debug flag). If the file doesn't exist:
-`sudo mount -t tracefs nodev /sys/kernel/tracing`.
-Limits: at most 3 format arguments; `%pI4` prints an IPv4 address from a
-pointer.
+Every `bpf_printk` call appears here, with CPU and timestamp. Tracing is
+**off unless loaded with `--debug`** (`sudo ./fw load veth0 --debug`). With it
+on, you get one line per passed TCP packet (`tcp ... flags=N`) and one per
+`ct_invalid` drop. Never benchmark in debug mode.
+
+- Nothing appears even with `--debug`? Check that it's really on:
+  `sudo bpftool prog dump xlated name xdp_fw | grep -c trace_vprintk` prints
+  2 with debug, 0 without.
+- `cat: .../trace_pipe: Device or resource busy`: only **one** reader at a
+  time, and another one is still open (often a `cat` suspended with Ctrl-Z
+  or left in the background). `pgrep -af trace_pipe` finds it;
+  `sudo pkill -f trace_pipe` removes it.
+- A test script's `wait` hangs forever: bare `wait` waits for *every*
+  background job of the shell, including stopped ones and old `nc -l`
+  listeners. Check `jobs -l`; use `wait %N` / `wait $pid`, or read the trace
+  in the foreground with `timeout` instead.
+- The file doesn't exist? `sudo mount -t tracefs nodev /sys/kernel/tracing`
+  and use `/sys/kernel/tracing/trace_pipe`.
+- Lines from other programs appear too: the trace buffer is shared
+  system-wide. Filter with `grep`.
+- Format limits: `bpf_printk` with ≤ 3 arguments uses `bpf_trace_printk`;
+  with more it uses `bpf_trace_vprintk` (kernel ≥ 5.16, up to 12 args).
+  `%pI4` prints an IPv4 address from a pointer.
+
+To add a temporary trace line, use the `DBG(...)` macro in `xdp_fw.c`, not
+bare `bpf_printk`, so it disappears when debug is off.
 
 ### 8.2 Find out where a packet was dropped with tcpdump
 In generic XDP the program runs **before** the point where tcpdump copies

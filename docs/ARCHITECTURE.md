@@ -96,7 +96,7 @@ connection the host opens on egress is recognised when replies arrive at XDP.
 
 | Map | Type | Key | Value | Written by | Read by |
 |---|---|---|---|---|---|
-| `stats` | `ARRAY`, 8 entries | `__u32` index (`enum stat_idx`) | `__u64` counter | XDP program (atomic add) | user space |
+| `stats` | `ARRAY`, 11 entries (`STAT_MAX`) | `__u32` index (`enum stat_idx`) | `__u64` counter | XDP program (atomic add) | user space |
 | `src_rules` | `LPM_TRIE`, ≤1024 entries, `BPF_F_NO_PREALLOC` | `{__u32 prefixlen (host order); __u32 addr (network order)}` | `__u32` action: 0 PASS, 1 DROP | user space | XDP program |
 | `port_rules` | `HASH`, ≤1024 entries | `{__u8 proto; __u8 pad=0; __u16 dport (network order)}` | `__u32` action | user space | XDP program |
 | `conntrack` | `LRU_HASH`, 65,536 entries | `ct_key` (16 B): normalised `{addr_lo, addr_hi, port_lo, port_hi, proto, pad[3]}`, network order | `ct_entry` (40 B): created/last-seen ns, packets per direction, packed `state` (TCP state + FIN bits, CAS-updated), `orig_is_lo` | XDP + TC programs | user space (`fw ct`) |
@@ -104,6 +104,12 @@ connection the host opens on egress is recognised when replies arrive at XDP.
 `stats` indices: 0 non-IPv4, 1 TCP, 2 UDP, 3 ICMP, 4 other L4, 5 malformed,
 6 dropped, 7 non-first fragment, 8 conntrack entries created,
 9 TCP with no connection (dropped), 10 entries expired.
+
+**Internal (not pinned):** `xdp_fw.rodata`, created by libbpf from the
+program's `const` globals and `bpf_printk` format strings. It holds
+`fw_debug`, set by `fw load ... --debug` before load and then frozen, so the
+verifier treats it as a constant and removes the tracing code when it's 0.
+Changing it requires a reload.
 
 ## Rule semantics
 
