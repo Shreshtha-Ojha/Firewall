@@ -10,9 +10,9 @@ iptables and nftables.
 | # | Milestone | Status |
 |---|---|---|
 | 1 | Toolchain + XDP packet counter | Done |
-| 2 | Safe packet parsing (Ethernet → IPv4 → TCP/UDP) | Done; UDP written, not yet tested |
-| 3 | Stateless rules in BPF maps | Done (CIDR source + TCP port rules); UDP port rules written, not yet tested |
-| 4 | User-space control CLI | Done except `fw del` (open exercise) |
+| 2 | Safe packet parsing (Ethernet → IPv4 → TCP/UDP) | Done (TCP + UDP) |
+| 3 | Stateless rules in BPF maps | Done (CIDR source + TCP/UDP port rules) |
+| 4 | User-space control CLI | Done (`load/unload/stats/add/del/list/ct`) |
 | 5 | Connection tracking | Steps 1–3 done (both directions, TCP state machine); step 4 (enforcement + timeouts) implemented, **not yet tested** |
 | 6 | SYN-flood mitigation + rate limiting | — |
 | 7 | Live web dashboard | — |
@@ -21,10 +21,8 @@ iptables and nftables.
 | 10 | Report, diagrams, demo video | — |
 
 ### Next session: fix known weak points before milestone 6
-1. ~~UDP is unfiltered~~: UDP parsing + port rules written (2026-11-29);
-   **test it**: `fw add port udp 9001 drop`, then send with
-   `nc -u` from the netns. Expect the `udp` and `dropped` counters to rise.
-2. **`fw del` not implemented.** (Exercise.)
+1. ~~UDP is unfiltered~~: UDP parsing + port rules done and tested (2026-11-29).
+2. ~~`fw del` not implemented~~: done and tested (2026-11-29).
 3. **Milestone 5 step 4 is untested**, and it's the first code that drops
    traffic based on state. Run the test plan in
    [docs/milestones/05-connection-tracking.md](docs/milestones/05-connection-tracking.md#step-4-enforcement-and-timeouts-not-yet-run)
@@ -67,6 +65,8 @@ sudo ./fw add src 10.0.0.0/24 drop     # block a subnet
 sudo ./fw add src 10.0.0.2 pass        # except one host (/32)
 sudo ./fw add port tcp 22 drop         # block TCP to port 22
 sudo ./fw add src 0.0.0.0/0 drop       # default-deny (longer prefixes override)
+sudo ./fw del src 10.0.0.0/24          # remove exactly that rule (the /32 stays)
+sudo ./fw del port tcp 22
 sudo ./fw list
 sudo ./fw stats   # non_ipv4 tcp udp icmp other_l4 malformed dropped fragment ct_new ct_invalid ct_expired
 sudo ./fw ct      # tracked TCP connections: state, packets, age, idle, ttl

@@ -5,7 +5,8 @@
 - Step 2 — CIDR source rules (LPM trie): done, tested.
 - Step 3 — protocol + destination-port rules (hash map), malformed → DROP,
   non-first fragments skip L4: done for TCP (tested). UDP port rules now
-  wired in via the milestone 2 exercise (compiles, not yet tested).
+  wired in via the milestone 2 exercise (tested: `udp 9001 drop` drops,
+  9002 passes).
 
 ## Goal
 

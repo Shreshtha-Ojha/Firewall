@@ -1,6 +1,6 @@
 # Architecture
 
-_Current as of milestone 5, step 4 (implemented, not yet tested). UDP parsing written, untested; `fw del` is an open exercise._
+_Current as of milestone 5, step 4 (implemented, not yet tested). UDP parsing and `fw del` done and tested._
 
 ## Components
 
@@ -12,7 +12,7 @@ _Current as of milestone 5, step 4 (implemented, not yet tested). UDP parsing wr
 | `fw_common.h` | Both | Shared map key/value layouts, actions, stat indices |
 | `fw` (`fw.c` + generated `xdp_fw.skel.h`) | User space (root) | Loads/attaches both programs (BPF object embedded), pins maps; stats, rule add/list, conntrack listing |
 | `/sys/fs/bpf/xdp_fw/` | bpffs | Pinned maps: how separate `fw` invocations find the same maps |
-| `bpftool` | User space | Still used for rule edits until `fw add/del` exist; debugging |
+| `bpftool` | User space | Debugging and inspecting raw map contents |
 | `setup_net.sh` | User space (root) | Creates the test network |
 
 ## Build pipeline
@@ -125,5 +125,5 @@ connection the host opens on egress is recognised when replies arrive at XDP.
 
 ## Not yet built
 
-`fw del` (M4 exercise), SYN-flood/rate limiting (M6),
+SYN-flood/rate limiting (M6),
 dashboard (M7), attack demo (M8), benchmarks (M9).

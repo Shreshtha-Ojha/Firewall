@@ -1,7 +1,7 @@
 # Milestone 2 — Verifier-safe packet parsing (Ethernet → IPv4 → TCP/UDP)
 
 **Status:** Ethernet, IPv4 and TCP parsing done and tested on veth0.
-UDP parsing written by the user (2026-11-29): compiles, **not yet tested**.
+UDP parsing written by the user (2026-11-29): tested on veth0.
 
 ## Goal
 
@@ -174,7 +174,7 @@ Stats keys: 0 non-IPv4, 1 TCP, 2 UDP, 3 ICMP, 4 other L4, 5 malformed,
 
 ## Your exercise: UDP
 
-**Done (2026-11-29), not yet tested.** The user's implementation:
+**Done and tested (2026-11-29).** The user's implementation:
 ```c
 case IPPROTO_UDP: {
     struct udphdr *udp = l4;

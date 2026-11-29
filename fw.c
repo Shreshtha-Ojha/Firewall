@@ -6,8 +6,8 @@
 //   fw stats             print packet counters
 //   fw add src <a.b.c.d/len> <drop|pass>
 //   fw add port <tcp|udp> <port> <drop|pass>
-//   fw del src <a.b.c.d/len>              (exercise: not implemented yet)
-//   fw del port <tcp|udp> <port>          (exercise: not implemented yet)
+//   fw del src <a.b.c.d/len>
+//   fw del port <tcp|udp> <port>
 //   fw list
 //   fw conntrack                          (alias: fw ct)
 //
@@ -416,23 +416,55 @@ static int cmd_add(int argc, char **argv)
     return 2;
 }
 
+// Delete one rule by its exact key. For the LPM trie, delete is an EXACT
+// match on (prefixlen, addr), not a longest-prefix lookup: deleting
+// 10.0.0.0/24 leaves a 10.0.0.5/32 rule untouched, and deleting 10.0.0.5/32
+// when only the /24 exists fails with ENOENT rather than removing the /24.
+static int delete_rule(const char *map, const void *key, const char *what)
+{
+    int fd = open_pinned(map);
+    if (fd < 0)
+        return 1;
+    int rc = 0;
+    if (bpf_map_delete_elem(fd, key)) {
+        if (errno == ENOENT)
+            fprintf(stderr, "no such rule: %s\n", what);
+        else
+            fprintf(stderr, "failed to delete from %s: %s\n", map, strerror(errno));
+        rc = 1;
+    } else {
+        printf("deleted rule: %s\n", what);
+    }
+    close(fd);
+    return rc;
+}
+
 // fw del src <cidr> | fw del port <proto> <port>
 static int cmd_del(int argc, char **argv)
 {
-    // TODO(you): implement rule deletion.
-    //  - Reuse parse_cidr() / parse_port_key() to build the key, exactly as
-    //    cmd_add does (no action argument here).
-    //  - Open the right pinned map with open_pinned("src_rules"/"port_rules").
-    //  - Call bpf_map_delete_elem(fd, &key). It returns 0 on success, or -1
-    //    with errno set.
-    //  - If errno == ENOENT the rule didn't exist: print a friendly
-    //    "no such rule" instead of a raw strerror, and return 1.
-    //  - close(fd) on every path.
-    //  - Mind the LPM detail: deleting 10.0.0.0/24 must not remove a /32
-    //    inside it. Test that the /32 survives (fw list).
-    (void)argc; (void)argv;
-    fprintf(stderr, "fw del: not implemented yet (see TODO in fw.c)\n");
-    return 1;
+    char what[64];
+    if (argc == 2 && !strcmp(argv[0], "src")) {
+        struct lpm_v4_key key;
+        if (parse_cidr(argv[1], &key))
+            return 2;
+        // Describe the NORMALISED key (host bits cleared), i.e. what we
+        // actually look for, so "10.0.0.5/24" reports "src 10.0.0.0/24".
+        char ip[INET_ADDRSTRLEN];
+        struct in_addr a = { .s_addr = key.addr };
+        inet_ntop(AF_INET, &a, ip, sizeof(ip));
+        snprintf(what, sizeof(what), "src %s/%u", ip, key.prefixlen);
+        return delete_rule("src_rules", &key, what);
+    }
+    if (argc == 3 && !strcmp(argv[0], "port")) {
+        struct port_key key;
+        if (parse_port_key(argv[1], argv[2], &key))
+            return 2;
+        snprintf(what, sizeof(what), "port %s %u", proto_name(key.proto), ntohs(key.dport));
+        return delete_rule("port_rules", &key, what);
+    }
+    fprintf(stderr, "usage: fw del src <a.b.c.d/len>\n"
+                    "       fw del port <tcp|udp> <port>\n");
+    return 2;
 }
 
 static int list_src_rules(void)

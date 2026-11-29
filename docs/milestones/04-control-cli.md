@@ -2,7 +2,8 @@
 
 **Status:** in progress.
 - Step 1 — build system, shared header, `fw load` / `fw unload` / `fw stats`: done, tested on veth0.
-- Step 2 — `fw add` / `fw list`: done, tested on veth0. `fw del`: exercise (TODO in `fw.c`).
+- Step 2 — `fw add` / `fw list`: done, tested on veth0.
+- Step 3 — `fw del`: implemented and tested 2026-11-29 (was an exercise).
 
 ## Goal
 
@@ -81,6 +82,7 @@ possible) — acceptable for a listing.
 | `fw.c` | Created: `load`, `unload`, `stats` | The control tool |
 | `.gitignore` | Added `fw` | Build output |
 | `fw.c` (step 2) | `parse_cidr`, `parse_port_key`, `parse_action`; `add`, `list`; `del` stub | Rule management in human terms |
+| `fw.c` (step 3) | `delete_rule()` + real `cmd_del` | Remove rules at runtime without unloading (which wipes every rule) |
 
 ## Code walkthrough (`fw.c`)
 
@@ -181,6 +183,34 @@ if (errno != ENOENT) /* real error */;
 returned. (The kernel copies `prev` in before writing `next`, so one buffer
 would also work; two make the "previous vs next" roles explicit.)
 
+### Step 3: deleting rules
+
+```c
+struct lpm_v4_key key;
+if (parse_cidr(argv[1], &key)) return 2;
+...
+if (bpf_map_delete_elem(fd, key)) {
+    if (errno == ENOENT) fprintf(stderr, "no such rule: %s\n", what);
+```
+- The key is built by the **same** parser `add` uses, so `del` normalises the
+  same way: `fw del src 10.0.0.5/24` deletes the stored `10.0.0.0/24`. If the
+  two commands parsed differently, a rule you just added might be impossible
+  to delete.
+- **LPM delete is exact, not longest-prefix.** A *lookup* in the trie with
+  `{32, 10.0.0.7}` returns the most specific stored prefix containing that
+  address. A *delete* with `{24, 10.0.0.0}` removes only the node whose
+  prefix length is exactly 24 and whose first 24 bits match. So deleting the
+  /24 leaves a `10.0.0.2/32` rule in place, and deleting `10.0.0.9/32` when
+  only the /24 exists fails with `ENOENT` instead of removing the /24.
+- User-space `bpf_map_delete_elem` returns 0 or −1 with `errno` set. `ENOENT`
+  is the expected "not there" answer, so it gets a friendly message; any other
+  errno (e.g. `EPERM` without root) is printed with `strerror`.
+- The file descriptor is closed on every path (`rc` is set, then one `close`).
+- Effect on the data path is immediate: the very next packet's lookup no
+  longer sees the rule. No reload, no lock: map updates are RCU-safe, so a
+  packet being processed on another CPU at that moment sees either the old
+  trie or the new one, never a half-deleted state.
+
 ## Design decisions
 
 | Decision | Alternative | Why |
@@ -193,6 +223,8 @@ would also work; two make the "previous vs next" roles explicit.)
 | CLI normalises CIDR host bits | Store as typed / reject | Same matching either way; normalising keeps `list` truthful and avoids "duplicate-looking" rules. Reject would be stricter but unfriendly |
 | Ports 1–65535 only | Allow 0 | Port 0 is reserved and never a valid destination |
 | `BPF_ANY` on add | `BPF_NOEXIST` + separate "replace" | Re-adding a rule with a new action is the common intent |
+| `del` takes the rule key only, no action | `del src <cidr> <action>` | The action is the value, not part of the key; requiring it adds nothing |
+| `del` of a missing rule exits 1 with "no such rule" | Exit 0 silently (idempotent) | Catches typos (wrong prefix length) that would otherwise look like success |
 | `unload` deletes pinned maps (rules lost) | Keep rules across unload/load | Simple, predictable "clean slate"; persistence can be added later |
 
 ## Problems hit
@@ -264,6 +296,23 @@ sudo bpftool map dump name port_rules  # raw bytes: key 06 00 23 28 — identica
 Order of the listed source rules is the trie's internal order, not insertion
 order.
 
+### Step 3: `fw del` (also covers the UDP port rule)
+
+```bash
+sudo ./fw load veth0
+sudo ./fw add src 10.0.0.0/24 drop
+sudo ./fw add src 10.0.0.2 pass
+sudo ./fw add port udp 9001 drop
+sudo ./fw del src 10.0.0.5/24          # note: host bits set; using 10.0.0.0/24
+                                       # deleted rule: src 10.0.0.0/24
+sudo ./fw list                         # 10.0.0.2/32 -> pass survives (exact-match delete)
+sudo ./fw del src 10.0.0.9             # no such rule: src 10.0.0.9/32   (exit code 1)
+sudo ./fw del port udp 9001            # deleted rule: port udp 9001
+sudo ./fw del port udp 9001            # no such rule: port udp 9001
+sudo ./fw del port udp                 # usage message, exit code 2
+sudo ./fw unload veth0
+```
+
 ## Viva / interview questions
 
 1. **Why are maps pinned?** So separate processes can find the same map by
@@ -314,3 +363,13 @@ order.
 
 15. **What rule gives default-deny with this design?** `fw add src 0.0.0.0/0
     drop` — every address matches /0, and any longer prefix overrides it.
+
+16. **You have rules `10.0.0.0/24 drop` and `10.0.0.2/32 pass`. What does
+    `fw del src 10.0.0.0/24` remove?** Only the /24. Trie deletion matches
+    prefix length and bits exactly; longest-prefix matching applies to
+    lookups only. The /32 stays.
+
+17. **Is it safe to delete a rule while packets are flowing?** Yes. BPF maps
+    are RCU-protected: a CPU in the middle of a lookup keeps a valid view
+    until it finishes, and the freed node is reclaimed only after every CPU
+    has moved on.
