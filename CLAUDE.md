@@ -26,11 +26,6 @@ Goal: a high-performance stateful firewall in eBPF/XDP, benchmarked against ipta
 - I'm learning eBPF through this project. I'm a strong programmer (competitive
   programming background) but new to kernel/networking code.
 - Work in small steps: one milestone piece at a time, not giant code dumps.
-- Before writing code, briefly explain the concept and WHY the design is the way it is.
-- After writing code, explain the non-obvious lines, especially anything the
-  verifier requires.
-- When something fails, explain the error before fixing it.
-- Occasionally leave a small piece for me to implement myself, with hints.
 - Show me commands that need sudo and let me run them myself.
 - Keep a setup script (setup_net.sh) that recreates the test network.
 - Commit to git after each working step with a clear message.
