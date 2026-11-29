@@ -1,6 +1,6 @@
 # Troubleshooting and debugging guide
 
-_Current as of milestone 5.5 step 1 (debug flag). Update this file whenever a new error
+_Current as of milestone 5.5 step 2 (IPv6 policy). Update this file whenever a new error
 is hit or a new component is added._
 
 This guide is organised by **symptom**: find what you see, then follow the
@@ -35,7 +35,7 @@ sudo tc filter show dev veth0 egress            # look for "tc_egress ... direct
 # Which BPF programs and maps exist?
 sudo bpftool prog show name xdp_fw
 sudo bpftool prog show name tc_egress
-sudo ls -l /sys/fs/bpf/xdp_fw                   # stats src_rules port_rules conntrack
+sudo ls -l /sys/fs/bpf/xdp_fw                   # stats src_rules port_rules conntrack config
 
 # What does the firewall think?
 sudo ./fw stats
@@ -48,7 +48,7 @@ Healthy output looks like this:
 - `ip link` shows exactly **one** `xdpgeneric` program and its id matches
   `bpftool prog show name xdp_fw`.
 - `tc filter show` lists one filter, `pref 1 ... handle 0x1 tc_egress`.
-- All four pinned maps exist.
+- All five pinned maps exist.
 
 Anything missing here is the problem; go to section 5.
 
@@ -64,7 +64,10 @@ tell you which exit a packet took.
 flowchart TD
     A[packet arrives on veth0] --> B{Ethernet + IPv4 parse}
     B -- too short / ihl<5 --> M[DROP<br/>malformed++]
-    B -- not IPv4 (ARP, IPv6) --> N[PASS<br/>non_ipv4++]
+    B -- IPv6 --> V6{fw set ipv6 pass?}
+    V6 -- no, default --> D6[DROP<br/>non_ipv4++ ipv6_dropped++]
+    V6 -- yes --> N6[PASS uninspected<br/>non_ipv4++]
+    B -- other non-IPv4, e.g. ARP --> N[PASS<br/>non_ipv4++]
     B -- ok --> C{src_rules LPM lookup<br/>on source IP}
     C -- longest match = drop --> D1[DROP<br/>dropped++]
     C -- no match / pass --> F{later fragment?}
@@ -91,7 +94,7 @@ Notes that matter when debugging:
   a port rule or by conntrack is counted in `tcp` *and* in `dropped` /
   `ct_invalid`. A packet dropped by a **source** rule is counted only in
   `dropped`: it never reaches the protocol switch.
-- **Total drops = `dropped` + `malformed` + `ct_invalid`.**
+- **Total drops = `dropped` + `malformed` + `ct_invalid` + `ipv6_dropped`.**
 - **Outbound** packets (the host sending) are never dropped. `tc_egress` only
   records them in `conntrack`. If something the host *sends* disappears,
   the firewall is not the cause.
@@ -110,7 +113,7 @@ until `fw unload` (which deletes the map).
 
 | Counter | Bumped in `xdp_fw.c` when | If it's rising unexpectedly |
 |---|---|---|
-| `non_ipv4` | EtherType ≠ IPv4 (ARP, IPv6) | Normal: ARP and IPv6 neighbour discovery run constantly. IPv6 traffic is **passed uninspected** (known gap) |
+| `non_ipv4` | EtherType ≠ IPv4 (ARP, IPv6, ...), passed or dropped | Normal: ARP and IPv6 neighbour discovery run constantly |
 | `tcp` | Valid TCP header (before rules) | Just volume; not a problem by itself |
 | `udp` | Valid UDP header (before rules) | Same |
 | `icmp` | Protocol 1 (`ping`) | Same. No rule type matches ICMP yet, only source rules |
@@ -121,6 +124,7 @@ until `fw unload` (which deletes the map).
 | `ct_new` | A conntrack entry was created (XDP or TC) | One per connection. Climbing fast with few real connections = SYN flood (milestone 6) |
 | `ct_invalid` | Inbound TCP with no live entry and not a bare SYN | See [6.2](#62-tcp-connections-hang-or-get-reset-ct_invalid-rises) |
 | `ct_expired` | A lookup found an entry idle past its timeout (deleted) | Normal over time. High right after long idle periods |
+| `ipv6_dropped` | IPv6 frame dropped by the IPv6 policy (default drop) | Expected: the kernel sends IPv6 neighbour/router discovery by itself. If IPv6 *should* work, `fw set ipv6 pass` |
 
 **Technique: diff the counters around one action.** Run `fw stats`, do *one*
 thing (one `nc`, one `hping3 -c 1`), run `fw stats` again. The counters that
@@ -177,6 +181,10 @@ Editing `xdp_fw.c` changes nothing until `fw` is rebuilt.
 ### `cannot open /sys/fs/bpf/xdp_fw/stats: No such file or directory`
 **Cause:** the firewall isn't loaded (or was unloaded, which deletes the pins).
 **Fix:** `sudo ./fw load veth0`.
+
+**Only one map missing** (e.g. `cannot open .../config` while `fw stats`
+works): the running firewall was loaded by an *older* `fw` that didn't have
+that map yet. Reload with the new binary: `fw unload veth0` + `fw load veth0`.
 
 ### `fw load` fails with a libbpf message about reusing a pinned map (parameter / definition mismatch)
 **Cause:** the map definition changed (e.g. `STAT_MAX` grew when new counters
@@ -302,9 +310,23 @@ be removed on the next touch".
 Conntrack tracks **TCP only**. UDP is filtered by port rules but not
 tracked; ICMP is only counted.
 
-### 6.7 IPv6 traffic isn't filtered
-Known gap: everything that isn't IPv4 is passed (counted as `non_ipv4`) so
-that ARP keeps working. Planned fix: drop IPv6 by default, keep ARP.
+### 6.7 IPv6 doesn't work at all (`ipv6_dropped` rises)
+By design: IPv6 is **dropped by default**, because the firewall can't parse
+IPv6, so passing it would skip every rule. This includes ICMPv6 neighbour
+discovery, so even `ping -6` to a directly connected neighbour fails.
+- Check: `sudo ./fw list` shows `ipv6 policy: drop`.
+- Fix (if you need IPv6): `sudo ./fw set ipv6 pass`. Takes effect on the next
+  packet; IPv6 is then passed **without any inspection** (no rules, no
+  conntrack).
+- On a real interface, think before `fw load`: an SSH session over IPv6 is
+  cut immediately.
+- The policy is reset to drop by `fw unload` + `fw load` (fresh `config` map).
+
+### 6.7b IPv6 still works although the policy is drop
+1. `sudo ./fw list`: is it really `drop`?
+2. Is the traffic going through veth0? `ping -6 ::1` uses `lo`.
+3. Is it *outgoing*? XDP only sees inbound frames. The host's own IPv6
+   packets leave freely; only the replies are dropped.
 
 ### 6.8 Connection states look wrong in `fw ct`
 - `pkts<` stays 0 for connections the host answers: TC egress not attached
@@ -330,6 +352,8 @@ that ARP keeps working. Planned fix: drop IPv6 by default, keep ARP.
 | `no such rule: ...` | 1 | `fw del` key not present (exact match) |
 | `cannot open /sys/fs/bpf/...` + hint | 1 | Not root, or not loaded (see section 5) |
 | `iteration failed: ...` | 0 | Listing aborted early; rare. Rerun |
+| `ipv6 policy: drop` / `pass` | 0 | `fw set ipv6` succeeded |
+| `usage: fw set ipv6 <drop\|pass>` | 2 | Unknown setting or value |
 
 ---
 

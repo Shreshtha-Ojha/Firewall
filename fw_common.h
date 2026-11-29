@@ -18,7 +18,16 @@ enum stat_idx {
     STAT_CT_NEW,        // conntrack entries created
     STAT_CT_INVALID,    // TCP packet with no connection and not a new SYN (dropped)
     STAT_CT_EXPIRED,    // entries found idle past their timeout (deleted lazily)
+    STAT_IPV6_DROPPED,  // IPv6 frames dropped by the IPv6 policy (default: drop)
     STAT_MAX,
+};
+
+// Indices into the `config` array map: runtime settings written by `fw set`.
+// Every setting is defined so that 0 (the value of a fresh, zero-filled array
+// map) is the SAFE default: if nobody ever writes the map, we fail closed.
+enum cfg_idx {
+    CFG_IPV6_ALLOW = 0, // 0 = drop IPv6 (default), 1 = pass it uninspected
+    CFG_MAX,
 };
 
 // Values stored in the rule maps.

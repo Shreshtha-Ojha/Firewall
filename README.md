@@ -28,8 +28,9 @@ iptables and nftables.
 4. ~~`bpf_printk` runs on every TCP packet~~: now only with
    `fw load <if> --debug`; zero cost when off (done and tested 2026-11-29;
    see [milestone 5.5](docs/milestones/05.5-hardening.md)).
-5. **IPv6 bypasses the firewall.** Non-IPv4 is passed so ARP works. Either drop
-   IPv6 by default (keep ARP) or document it as a known limitation.
+5. ~~IPv6 bypasses the firewall~~: IPv6 now dropped by default; ARP still
+   passes; `fw set ipv6 pass` allows it at runtime (done and tested
+   2026-11-29; see [milestone 5.5](docs/milestones/05.5-hardening.md)).
 6. **No automated tests.** Add `tests/run.sh`: set up the network, load the
    firewall, send specific packets (hping3/scapy), assert stats counters.
 7. **Strict pickup kills existing connections** on `fw load`. Harmless on veth;
@@ -44,7 +45,7 @@ iptables and nftables.
 ## Setup
 
 ```bash
-sudo ./setup_net.sh            # veth0 (10.0.0.1) <-> veth1 (10.0.0.2, netns "test")
+sudo ./setup_net.sh            # veth0 (10.0.0.1, fd00::1) <-> veth1 (10.0.0.2, fd00::2, netns "test")
 make                           # builds xdp_fw.o, xdp_fw.skel.h, fw
 sudo ./fw load veth0           # attach XDP (ingress) + TC (egress), pin maps in /sys/fs/bpf/xdp_fw
                                #   add --debug for per-packet tracing in trace_pipe
@@ -67,8 +68,9 @@ sudo ./fw add port tcp 22 drop         # block TCP to port 22
 sudo ./fw add src 0.0.0.0/0 drop       # default-deny (longer prefixes override)
 sudo ./fw del src 10.0.0.0/24          # remove exactly that rule (the /32 stays)
 sudo ./fw del port tcp 22
+sudo ./fw set ipv6 pass                # IPv6 is dropped by default (no IPv6 parser); allow it uninspected
 sudo ./fw list
-sudo ./fw stats   # non_ipv4 tcp udp icmp other_l4 malformed dropped fragment ct_new ct_invalid ct_expired
+sudo ./fw stats   # non_ipv4 tcp udp icmp other_l4 malformed dropped fragment ct_new ct_invalid ct_expired ipv6_dropped
 sudo ./fw ct      # tracked TCP connections: state, packets, age, idle, ttl
 ```
 

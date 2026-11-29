@@ -41,3 +41,4 @@
 | 2026-11-29 | `fw del` takes the exact rule key, reuses `add`'s parsers, and fails with "no such rule" on ENOENT | Same normalisation as add; LPM delete is exact-match; a missing rule is usually a typo |
 | 2026-11-29 | Add `docs/TROUBLESHOOTING.md`, organised by symptom, with counter-to-code mapping | Each drop exit bumps a distinct counter, so counters + tcpdump locate any failure; one place to look instead of searching every milestone's "Problems hit" |
 | 2026-11-29 | Per-packet tracing behind a `.rodata` flag set by `fw load --debug` | Verifier removes dead branches on frozen constants: zero cost when off, no rebuild to switch; trade-off is a reload to toggle |
+| 2026-11-29 | Drop IPv6 by default; runtime override `fw set ipv6 pass` via a pinned `config` array map with "0 = safe" (`CFG_IPV6_ALLOW`) semantics | No IPv6 parser, so passing it bypassed every rule; zero-filled map fails closed; runtime switch keeps rules and connections |

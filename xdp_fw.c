@@ -8,6 +8,7 @@
 //      step 3: TCP state machine, updated lock-free with compare-and-swap;
 //      step 4: enforcement (drop TCP of unknown connections) + idle timeouts).
 //  - Weak-point fix: per-packet bpf_printk only when loaded with --debug.
+//  - Weak-point fix: IPv6 dropped by default (`config` map, `fw set ipv6`).
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/ip.h>
@@ -29,6 +30,14 @@ struct {
     __type(key, __u32);
     __type(value, __u64);
 } stats SEC(".maps");
+
+// Runtime settings (enum cfg_idx), written by `fw set`. Zero = safe default.
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, CFG_MAX);
+    __type(key, __u32);
+    __type(value, __u32);
+} config SEC(".maps");
 
 // Source-address rules, e.g. 10.0.0.0/24 -> DROP, 10.0.0.5/32 -> PASS.
 // A lookup returns the value of the LONGEST matching prefix.
@@ -220,7 +229,8 @@ unknown:
 
 enum parse_result {
     PARSE_OK = 0,
-    PARSE_NON_IPV4,
+    PARSE_IPV6,
+    PARSE_NON_IPV4,     // anything else: ARP, ...
     PARSE_MALFORMED,
 };
 
@@ -239,6 +249,8 @@ static __always_inline int parse_ipv4(void *data, void *data_end,
     // h_proto is big-endian on the wire. Compare against a byte-swapped
     // constant (bpf_htons is evaluated at compile time) instead of swapping
     // the packet field on every packet.
+    if (eth->h_proto == bpf_htons(ETH_P_IPV6))
+        return PARSE_IPV6;
     if (eth->h_proto != bpf_htons(ETH_P_IP))
         return PARSE_NON_IPV4;
 
@@ -275,6 +287,18 @@ int xdp_fw(struct xdp_md *ctx)
     struct iphdr *ip;
     void *l4;
     int res = parse_ipv4(data, data_end, &ip, &l4);
+    if (res == PARSE_IPV6) {
+        // We have no IPv6 parser or rules, so passing IPv6 would let it
+        // bypass every rule and the conntrack policy. Drop it unless the
+        // admin explicitly allowed it (`fw set ipv6 pass`).
+        count(STAT_NON_IPV4);
+        __u32 k = CFG_IPV6_ALLOW;
+        __u32 *allow = bpf_map_lookup_elem(&config, &k);
+        if (allow && *allow)
+            return XDP_PASS;
+        count(STAT_IPV6_DROPPED);
+        return XDP_DROP;
+    }
     if (res == PARSE_NON_IPV4) {
         count(STAT_NON_IPV4);
         return XDP_PASS;

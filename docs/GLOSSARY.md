@@ -77,6 +77,10 @@ ephemeral port, which is why destination-port rules don't block them.
 **EtherType** — 16-bit Ethernet header field (`h_proto`) naming the payload
 protocol: `0x0800` IPv4, `0x86DD` IPv6, `0x0806` ARP.
 
+**Fail closed / fail open** — What a security system does when configuration
+is missing or something unexpected happens: deny (closed) or allow (open).
+The firewall's `config` map is designed so its zero default fails closed.
+
 **Fragment (IP fragment)** — A piece of an IP packet that was split because it
 was too big for a link. Only the first fragment (offset 0) carries the TCP/UDP
 header; `frag_off` holds 3 flag bits and a 13-bit offset.
@@ -121,6 +125,10 @@ words (5–15 → 20–60 bytes).
 **Ingress / egress** — Incoming / outgoing traffic on an interface. XDP only
 handles ingress.
 
+**IPv6** — The successor to IPv4: 128-bit addresses (`fd00::1`), a fixed
+40-byte base header and optional extension headers chained before TCP/UDP.
+EtherType `0x86DD`. Not parsed by this firewall; dropped by default.
+
 **JIT (Just-In-Time compilation)** — Translating BPF bytecode to native machine
 code at load time for speed.
 
@@ -150,6 +158,9 @@ programs and user space.
 
 **Native XDP (driver mode)** — XDP run inside the NIC driver before any
 `sk_buff` allocation. Fastest mode; not available on WSL2.
+
+**NDP (Neighbour Discovery Protocol)** — IPv6's replacement for ARP: finds
+neighbours' MAC addresses using ICMPv6 messages. Dropping IPv6 drops NDP too.
 
 **Netfilter / iptables / nftables** — The traditional Linux firewall framework
 and its two rule tools. They run later in the stack than XDP; our benchmark
@@ -225,6 +236,10 @@ are invisible to tcpdump on that interface.
 
 **Trace pipe (tracefs)** — `/sys/kernel/debug/tracing/trace_pipe`: a
 kernel file that streams `bpf_printk` output. Reading it consumes the lines.
+
+**ULA (Unique Local Address)** — IPv6 private addresses (`fc00::/7`, in
+practice `fd00::/8`), the equivalent of IPv4's 10.0.0.0/8. Used on the test
+network: `fd00::1`, `fd00::2`.
 
 **Verifier log** — The verifier's step-by-step trace of a rejected program,
 printed by libbpf on load failure. The last lines say which instruction was

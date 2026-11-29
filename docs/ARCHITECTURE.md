@@ -1,6 +1,6 @@
 # Architecture
 
-_Current as of milestone 5 (complete and tested). UDP parsing and `fw del` done and tested. For failures see [TROUBLESHOOTING.md](TROUBLESHOOTING.md)._
+_Current as of milestone 5.5 step 2 (IPv6 policy). Milestone 5 complete and tested. UDP parsing and `fw del` done and tested. For failures see [TROUBLESHOOTING.md](TROUBLESHOOTING.md)._
 
 ## Components
 
@@ -28,7 +28,7 @@ fw.c + fw_common.h + xdp_fw.skel.h --cc -lbpf--> fw
 ```mermaid
 flowchart LR
     L["fw load veth0"] -- "open/load (verifier)" --> K[(kernel: xdp_fw prog + maps)]
-    L -- pin --> P["/sys/fs/bpf/xdp_fw/{stats,src_rules,port_rules,conntrack}"]
+    L -- pin --> P["/sys/fs/bpf/xdp_fw/{stats,src_rules,port_rules,conntrack,config}"]
     L -- "bpf_xdp_attach (netlink)" --> V[veth0 XDP hook]
     L -- "bpf_tc_attach (clsact egress)" --> TE[veth0 TC egress]
     S["fw stats"] -- bpf_obj_get --> P
@@ -43,6 +43,7 @@ flowchart LR
         default netns (host)                      netns "test"
   ┌───────────────────────────┐            ┌──────────────────────┐
   │  veth0  10.0.0.1/24       │◀══════════▶│  veth1  10.0.0.2/24  │
+  │         fd00::1/64        │            │         fd00::2/64   │
   │   └─ XDP: xdp_fw (ingress)│  veth pair │                      │
   └───────────────────────────┘            └──────────────────────┘
 ```
@@ -55,9 +56,13 @@ namespace (10.0.0.2 → 10.0.0.1).
 flowchart TD
     A[Packet arrives on veth0] --> B{Ethernet header<br/>in bounds?}
     B -- no --> M[stats.malformed++<br/>XDP_DROP]
-    B -- yes --> C{EtherType == IPv4?}
-    C -- no --> N[stats.non_ipv4++<br/>XDP_PASS]
-    C -- yes --> D{IPv4 header in bounds<br/>and IHL valid?}
+    B -- yes --> C{EtherType}
+    C -- "IPv6 (0x86DD)" --> V6{config&#91;IPV6_ALLOW&#93;?}
+    V6 -- "1 (fw set ipv6 pass)" --> N6[stats.non_ipv4++<br/>XDP_PASS uninspected]
+    V6 -- "0 (default)" --> D6[stats.non_ipv4++, ipv6_dropped++<br/>XDP_DROP]
+    C -- "other (ARP, ...)" --> N[stats.non_ipv4++<br/>XDP_PASS]
+    C -- "IPv4 (0x0800)" --> D
+    D{IPv4 header in bounds<br/>and IHL valid?}
     D -- no --> M
     D -- yes --> E[LPM lookup:<br/>src_rules&#91;saddr/32&#93;]
     E -- DROP --> X[stats.dropped++<br/>XDP_DROP]
@@ -96,14 +101,21 @@ connection the host opens on egress is recognised when replies arrive at XDP.
 
 | Map | Type | Key | Value | Written by | Read by |
 |---|---|---|---|---|---|
-| `stats` | `ARRAY`, 11 entries (`STAT_MAX`) | `__u32` index (`enum stat_idx`) | `__u64` counter | XDP program (atomic add) | user space |
+| `stats` | `ARRAY`, 12 entries (`STAT_MAX`) | `__u32` index (`enum stat_idx`) | `__u64` counter | XDP program (atomic add) | user space |
 | `src_rules` | `LPM_TRIE`, ≤1024 entries, `BPF_F_NO_PREALLOC` | `{__u32 prefixlen (host order); __u32 addr (network order)}` | `__u32` action: 0 PASS, 1 DROP | user space | XDP program |
 | `port_rules` | `HASH`, ≤1024 entries | `{__u8 proto; __u8 pad=0; __u16 dport (network order)}` | `__u32` action | user space | XDP program |
 | `conntrack` | `LRU_HASH`, 65,536 entries | `ct_key` (16 B): normalised `{addr_lo, addr_hi, port_lo, port_hi, proto, pad[3]}`, network order | `ct_entry` (40 B): created/last-seen ns, packets per direction, packed `state` (TCP state + FIN bits, CAS-updated), `orig_is_lo` | XDP + TC programs | user space (`fw ct`) |
 
 `stats` indices: 0 non-IPv4, 1 TCP, 2 UDP, 3 ICMP, 4 other L4, 5 malformed,
 6 dropped, 7 non-first fragment, 8 conntrack entries created,
-9 TCP with no connection (dropped), 10 entries expired.
+9 TCP with no connection (dropped), 10 entries expired, 11 IPv6 dropped by
+policy.
+
+| `config` | `ARRAY`, `CFG_MAX` (1) entries | `__u32` index (`enum cfg_idx`) | `__u32` setting. `CFG_IPV6_ALLOW`: 0 drop (default), 1 pass | user space (`fw set`) | XDP program |
+
+Every `config` setting is defined so that **0 is the safe value**: a fresh
+array map is zero-filled, so the firewall fails closed even if `fw` never
+writes it.
 
 **Internal (not pinned):** `xdp_fw.rodata`, created by libbpf from the
 program's `const` globals and `bpf_printk` format strings. It holds
@@ -113,7 +125,11 @@ Changing it requires a reload.
 
 ## Rule semantics
 
-- Default **allow**: a packet with no matching rule is passed.
+- **EtherType policy:** IPv4 is inspected (everything below). IPv6 is
+  **dropped** by default because there is no IPv6 parser, so passing it would
+  bypass every rule; `fw set ipv6 pass` lets it through uninspected. ARP and
+  other EtherTypes pass (ARP is required for IPv4 to work).
+- Default **allow** (IPv4): a packet with no matching rule is passed.
 - Source-address rules are CIDR prefixes; the **longest matching prefix** wins.
 - Then protocol + destination-port rules (exact match). A DROP from either
   table drops; a source PASS is only an exception to a source DROP.
