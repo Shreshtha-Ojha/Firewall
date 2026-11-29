@@ -1,6 +1,6 @@
 # Architecture
 
-_Current as of milestone 5, step 4 (implemented, not yet tested). UDP parsing and `fw del` done and tested._
+_Current as of milestone 5 (complete and tested). UDP parsing and `fw del` done and tested. For failures see [TROUBLESHOOTING.md](TROUBLESHOOTING.md)._
 
 ## Components
 

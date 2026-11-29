@@ -13,7 +13,7 @@ iptables and nftables.
 | 2 | Safe packet parsing (Ethernet → IPv4 → TCP/UDP) | Done (TCP + UDP) |
 | 3 | Stateless rules in BPF maps | Done (CIDR source + TCP/UDP port rules) |
 | 4 | User-space control CLI | Done (`load/unload/stats/add/del/list/ct`) |
-| 5 | Connection tracking | Steps 1–3 done (both directions, TCP state machine); step 4 (enforcement + timeouts) implemented, **not yet tested** |
+| 5 | Connection tracking | Done (both directions, TCP state machine, enforcement, per-state timeouts) |
 | 6 | SYN-flood mitigation + rate limiting | — |
 | 7 | Live web dashboard | — |
 | 8 | Attack demo | — |
@@ -23,10 +23,8 @@ iptables and nftables.
 ### Next session: fix known weak points before milestone 6
 1. ~~UDP is unfiltered~~: UDP parsing + port rules done and tested (2026-11-29).
 2. ~~`fw del` not implemented~~: done and tested (2026-11-29).
-3. **Milestone 5 step 4 is untested**, and it's the first code that drops
-   traffic based on state. Run the test plan in
-   [docs/milestones/05-connection-tracking.md](docs/milestones/05-connection-tracking.md#step-4-enforcement-and-timeouts-not-yet-run)
-   (needs `hping3`).
+3. ~~Milestone 5 step 4 is untested~~: all five checks of the
+   [step 4 test plan](docs/milestones/05-connection-tracking.md) passed (2026-11-29).
 4. **`bpf_printk` runs on every TCP packet.** Put it behind a debug flag or
    remove it before any benchmark (milestone 9).
 5. **IPv6 bypasses the firewall.** Non-IPv4 is passed so ARP works. Either drop
@@ -75,6 +73,7 @@ sudo ./fw ct      # tracked TCP connections: state, packets, age, idle, ttl
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md)
+- [Troubleshooting and debugging](docs/TROUBLESHOOTING.md): start here when something breaks
 - [Glossary](docs/GLOSSARY.md)
 - [Decision log](docs/DECISIONS.md)
 - Milestones: [1](docs/milestones/01-toolchain-and-packet-counter.md) ·

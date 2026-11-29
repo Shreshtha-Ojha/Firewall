@@ -1,0 +1,403 @@
+# Troubleshooting and debugging guide
+
+_Current as of milestone 5 (complete). Update this file whenever a new error
+is hit or a new component is added._
+
+This guide is organised by **symptom**: find what you see, then follow the
+"check" commands to confirm the cause before applying the fix. Section 1 is a
+triage checklist that captures the whole system state in one go; run it
+first and paste its output when asking for help.
+
+Contents
+1. [Triage: capture the full state](#1-triage-capture-the-full-state)
+2. [Where can a packet die? (the decision path)](#2-where-can-a-packet-die-the-decision-path)
+3. [Reading the counters](#3-reading-the-counters)
+4. [Build errors](#4-build-errors)
+5. [Load / attach errors](#5-load--attach-errors)
+6. [Runtime: traffic behaves wrongly](#6-runtime-traffic-behaves-wrongly)
+7. [CLI (`fw`) errors](#7-cli-fw-errors)
+8. [Debugging techniques](#8-debugging-techniques)
+9. [Full manual reset](#9-full-manual-reset)
+
+---
+
+## 1. Triage: capture the full state
+
+```bash
+# Is the test network there? (lost on every WSL restart)
+ip -br addr show veth0
+sudo ip netns exec test ip -br addr show veth1
+
+# What is attached to veth0?
+ip link show veth0                              # look for "xdpgeneric ... prog/xdp id N"
+sudo tc filter show dev veth0 egress            # look for "tc_egress ... direct-action"
+
+# Which BPF programs and maps exist?
+sudo bpftool prog show name xdp_fw
+sudo bpftool prog show name tc_egress
+sudo ls -l /sys/fs/bpf/xdp_fw                   # stats src_rules port_rules conntrack
+
+# What does the firewall think?
+sudo ./fw stats
+sudo ./fw list
+sudo ./fw ct
+```
+
+Healthy output looks like this:
+- `veth0` is `UP` with `10.0.0.1/24`; `veth1` (in netns) with `10.0.0.2/24`.
+- `ip link` shows exactly **one** `xdpgeneric` program and its id matches
+  `bpftool prog show name xdp_fw`.
+- `tc filter show` lists one filter, `pref 1 ... handle 0x1 tc_egress`.
+- All four pinned maps exist.
+
+Anything missing here is the problem; go to section 5.
+
+---
+
+## 2. Where can a packet die? (the decision path)
+
+Every **inbound** packet on veth0 goes through `xdp_fw` (in `xdp_fw.c`) in
+this order. Each exit is labelled with the counter it bumps, so the counters
+tell you which exit a packet took.
+
+```mermaid
+flowchart TD
+    A[packet arrives on veth0] --> B{Ethernet + IPv4 parse}
+    B -- too short / ihl<5 --> M[DROP<br/>malformed++]
+    B -- not IPv4 (ARP, IPv6) --> N[PASS<br/>non_ipv4++]
+    B -- ok --> C{src_rules LPM lookup<br/>on source IP}
+    C -- longest match = drop --> D1[DROP<br/>dropped++]
+    C -- no match / pass --> F{later fragment?}
+    F -- yes --> FP[PASS<br/>fragment++]
+    F -- no --> P{ip->protocol}
+    P -- ICMP --> I[PASS<br/>icmp++]
+    P -- other --> O[PASS<br/>other_l4++]
+    P -- UDP --> U{UDP header fits?}
+    U -- no --> M
+    U -- yes, udp++ --> UR{port_rules udp dport = drop?}
+    UR -- yes --> D2[DROP<br/>dropped++]
+    UR -- no --> UP[PASS]
+    P -- TCP --> T{TCP header fits?}
+    T -- no --> M
+    T -- yes, tcp++ --> TR{port_rules tcp dport = drop?}
+    TR -- yes --> D3[DROP<br/>dropped++]
+    TR -- no --> CT{ct_track:<br/>live entry, or SYN without ACK?}
+    CT -- no --> X[DROP<br/>ct_invalid++]
+    CT -- yes --> TP[PASS]
+```
+
+Notes that matter when debugging:
+- **`tcp` and `udp` are counted before the port rule.** A TCP packet dropped by
+  a port rule or by conntrack is counted in `tcp` *and* in `dropped` /
+  `ct_invalid`. A packet dropped by a **source** rule is counted only in
+  `dropped`: it never reaches the protocol switch.
+- **Total drops = `dropped` + `malformed` + `ct_invalid`.**
+- **Outbound** packets (the host sending) are never dropped. `tc_egress` only
+  records them in `conntrack`. If something the host *sends* disappears,
+  the firewall is not the cause.
+- Port rules match the **destination** port of **inbound** packets only.
+  `fw add port tcp 9000 drop` blocks connections *to* the host's port 9000.
+  It does not block the host connecting *out* to some server's port 9000:
+  the replies from that server have destination port = the host's random
+  (ephemeral) port.
+
+---
+
+## 3. Reading the counters
+
+`sudo ./fw stats` prints the `stats` array map. Every counter only grows
+until `fw unload` (which deletes the map).
+
+| Counter | Bumped in `xdp_fw.c` when | If it's rising unexpectedly |
+|---|---|---|
+| `non_ipv4` | EtherType ≠ IPv4 (ARP, IPv6) | Normal: ARP and IPv6 neighbour discovery run constantly. IPv6 traffic is **passed uninspected** (known gap) |
+| `tcp` | Valid TCP header (before rules) | Just volume; not a problem by itself |
+| `udp` | Valid UDP header (before rules) | Same |
+| `icmp` | Protocol 1 (`ping`) | Same. No rule type matches ICMP yet, only source rules |
+| `other_l4` | Any other IP protocol | Unusual on the test network; check with tcpdump |
+| `malformed` | Header shorter than it must be, `ihl < 5` | Hand-crafted packets with bad headers, or a parser bug. Real stacks never send these |
+| `dropped` | A **source** or **port** rule said drop | Check `fw list`; a broad source rule such as `0.0.0.0/0 drop` blocks everything |
+| `fragment` | Non-first IP fragment (passed, no L4 check) | Large UDP datagrams (> MTU) get fragmented; normal |
+| `ct_new` | A conntrack entry was created (XDP or TC) | One per connection. Climbing fast with few real connections = SYN flood (milestone 6) |
+| `ct_invalid` | Inbound TCP with no live entry and not a bare SYN | See [6.2](#62-tcp-connections-hang-or-get-reset-ct_invalid-rises) |
+| `ct_expired` | A lookup found an entry idle past its timeout (deleted) | Normal over time. High right after long idle periods |
+
+**Technique: diff the counters around one action.** Run `fw stats`, do *one*
+thing (one `nc`, one `hping3 -c 1`), run `fw stats` again. The counters that
+moved tell you exactly which exit in section 2 the packets took:
+```bash
+sudo ./fw stats > /tmp/before; <your one test>; sudo ./fw stats | diff /tmp/before - 
+```
+
+---
+
+## 4. Build errors
+
+### `fatal error: 'asm/types.h' file not found`
+**Cause:** clang targeting BPF doesn't search the multiarch include directory
+where Debian/Ubuntu keep `asm/`.
+**Fix:** the Makefile passes `-I/usr/include/x86_64-linux-gnu`; if you compile
+by hand, add it. Use `make`, not a hand-typed clang command.
+
+### `bpftool: command not found` (while building the skeleton)
+**Cause:** bpftool was built from source and isn't on root's / your `PATH`.
+**Check:** `which bpftool`. **Fix:** `make BPFTOOL=/path/to/bpftool`.
+
+### Errors about `__sync_val_compare_and_swap` / atomics, or the program is rejected for an unknown instruction
+**Cause:** compare-and-swap needs BPF ISA v3 (`-mcpu=v3`) and kernel ≥ 5.12.
+**Check:** `grep mcpu Makefile`. **Note:** `llvm-objdump -d xdp_fw.o` shows
+`<unknown>` for v3 atomics by default; use `llvm-objdump -d --mcpu=v3 xdp_fw.o`
+to see `cmpxchg32_32`. That is a display issue, not a build failure.
+
+### `static assertion failed: "ct_key layout"` (or another layout)
+**Cause:** a struct in `fw_common.h` was changed and the compiler inserted
+hidden padding. Kernel and user space would then disagree about key bytes and
+lookups would silently miss.
+**Fix:** reorder fields from largest to smallest or add explicit `pad`
+fields until the size matches, then update the `_Static_assert` on purpose.
+
+### `fw` behaves like old code after editing `xdp_fw.c`
+**Cause:** the BPF object is **embedded** in `fw` via `xdp_fw.skel.h`.
+Editing `xdp_fw.c` changes nothing until `fw` is rebuilt.
+**Fix:** `make` (it rebuilds `xdp_fw.o` → skeleton → `fw`), then
+`fw unload` + `fw load`: the running program is the one loaded last time.
+
+---
+
+## 5. Load / attach errors
+
+### `unknown interface 'veth0'`
+**Cause:** WSL restarted; the veth pair and netns are gone.
+**Fix:** `sudo ./setup_net.sh`.
+
+### `cannot open /sys/fs/bpf/xdp_fw/...: Permission denied` / `Operation not permitted`
+**Cause:** not root. Every `bpf()` map access and bpffs read needs root.
+**Fix:** `sudo ./fw ...`.
+
+### `cannot open /sys/fs/bpf/xdp_fw/stats: No such file or directory`
+**Cause:** the firewall isn't loaded (or was unloaded, which deletes the pins).
+**Fix:** `sudo ./fw load veth0`.
+
+### `fw load` fails with a libbpf message about reusing a pinned map (parameter / definition mismatch)
+**Cause:** the map definition changed (e.g. `STAT_MAX` grew when new counters
+were added), but the old map is still pinned. libbpf refuses to reuse a pin
+whose size or type differs from the new definition.
+**Fix:** `sudo ./fw unload veth0` (removes the pins), then `fw load` again.
+**Rule of thumb:** after changing anything in `fw_common.h`, always unload
+before loading.
+
+### `couldn't retrieve pinned map '.../xdp_fw.rodata': Operation not permitted`
+**Cause:** libbpf-internal maps (`.rodata`, from `bpf_printk` strings) were
+being pinned; bpffs rejects names containing `.`. Fixed in milestone 4 by
+pinning only the names in `map_names[]`.
+**If it comes back:** a new map was probably pinned by iterating all maps.
+Pin by name only. (The `ulimit -l` hint libbpf prints with it is a red
+herring on kernels ≥ 5.11.)
+
+### `an XDP program is already attached; run: fw unload veth0`
+**Cause:** `UPDATE_IF_NOEXIST`: we refuse to replace someone else's program,
+or our own from a previous load.
+**Check:** `ip link show veth0`. **Fix:** `sudo ./fw unload veth0`. If the
+program wasn't loaded by `fw` (e.g. an `ip link ... xdpgeneric obj` from
+milestones 1–3): `sudo ip link set dev veth0 xdpgeneric off`.
+
+### `a TC filter with our handle/priority already exists`
+**Cause:** a TC egress filter with handle 1 / priority 1 is left over (crash,
+or manual `tc` experiments). `fw load` rolls back the XDP attach in this case.
+**Fix:** `sudo ./fw unload veth0`, or by hand:
+`sudo tc filter del dev veth0 egress pref 1`.
+
+### `failed to load BPF program` followed by a long verifier log
+The verifier explains *why* in the last lines of the log. Read from the
+bottom up: the last instruction shown is the one it rejected, and the lines
+above show the register states that led there. Common messages:
+
+| Message (approximate) | Meaning | Usual fix |
+|---|---|---|
+| `invalid access to packet, off=X size=Y, R? ... offset is outside of the packet` | Read a header without proving it fits before `data_end` | Add `if ((void *)(hdr + 1) > data_end) goto malformed;` before the first access |
+| `R0 invalid mem access 'map_value_or_null'` | Used a `bpf_map_lookup_elem` result without a NULL check | `if (!ptr) ...` before dereferencing |
+| `invalid indirect read from stack` | A map key passed to a helper has uninitialised bytes (padding) | Zero the key: `struct k key = {};` or set every field, including `pad` |
+| `back-edge from insn ... ` / `infinite loop detected` | A loop the verifier can't prove terminates | Bounded loop with a constant limit, or `#pragma unroll` |
+| `cannot call GPL-restricted function from non-GPL compatible program` | `bpf_printk` and others need a GPL licence | Keep `char LICENSE[] SEC("license") = "GPL";` |
+| `program of this type cannot use helper bpf_...` | Helper not allowed for XDP / TC | Choose a helper allowed for that program type |
+
+To see the log for a program `fw` won't load, it's printed automatically by
+libbpf on failure. Pipe it to a file: `sudo ./fw load veth0 2> verifier.log`.
+
+### Noise you can ignore
+- `libbpf: Kernel error message: Parent Qdisc doesn't exists` and
+  `Exclusivity flag on, cannot modify`: expected netlink answers when creating
+  or querying the `clsact` qdisc. `fw` now mutes both; if they appear again, a
+  new TC call was added without the `silent_print` wrapper.
+
+---
+
+## 6. Runtime: traffic behaves wrongly
+
+### 6.1 Nothing gets through at all (ping and TCP both fail)
+Check in this order:
+1. `ip link show veth0`. Is the **milestone 1** program (`count_packets` from
+   `xdp_count.c`, which returns `XDP_DROP` for everything) attached instead of `xdp_fw`?
+   `sudo bpftool prog show id <id>` shows its name.
+   Fix: `sudo ip link set dev veth0 xdpgeneric off`, then `fw load`.
+2. `sudo ./fw list`. Is there a broad source drop (`0.0.0.0/0 drop`,
+   `10.0.0.0/24 drop`) without a more specific `pass`?
+3. `sudo ./fw stats`. Is `malformed` rising? That would be a parser bug.
+4. Unload the firewall entirely (`fw unload veth0`) and retry. If it still
+   fails, the network itself is broken: rerun `sudo ./setup_net.sh`.
+
+### 6.2 TCP connections hang or get reset (`ct_invalid` rises)
+`ct_invalid` means "TCP packet with no live conntrack entry, not a bare SYN".
+Possible causes:
+
+| Cause | How to recognise it | Fix |
+|---|---|---|
+| **Strict pickup after a reload.** The connection was open before `fw load`, so the table has no entry for it | Only connections that survived a reload fail; new ones work | Expected behaviour (see milestone 5). Reconnect. Loose pickup is a planned option |
+| **Entry expired.** Idle longer than its state's timeout (half-open 30 s, established 1 h, FIN_WAIT 60 s, CLOSED 10 s) | `ct_expired` rose too; `fw ct` showed the entry `(expired)` before | Expected. Raise the timeout in `fw_common.h` if it was too short |
+| **TC egress program not attached.** The host's own SYN isn't recorded, so the server's SYN-ACK arrives with no entry | **Outbound** connections from the host fail, inbound ones work; `tc filter show dev veth0 egress` is empty | `fw unload` + `fw load` |
+| **Entry evicted by the LRU.** Table full (65,536 entries) | Happens only under flood; `fw ct` shows ~65,536 connections | Expected under attack; milestone 6 adds SYN-flood mitigation |
+| **Port reuse after CLOSED.** A new connection on the same 4-tuple before the CLOSED entry expired | Rare; only with fixed source ports (e.g. `hping3 -s` with `-k`) | A fresh SYN restarts the entry (`CLOSED → SYN_SENT`); check the client actually sends a SYN |
+
+To see *which* packets were invalid, temporarily add to the drop branch in
+`xdp_fw.c`:
+```c
+bpf_printk("ct_invalid %pI4:%u -> %pI4:%u flags=%x", &ip->saddr,
+           bpf_ntohs(tcp->source), &ip->daddr, bpf_ntohs(tcp->dest),
+           tcp_flags_of(tcp));
+```
+`flags` uses `CT_TCP_*` from `fw_common.h`: `1` SYN, `2` ACK, `4` FIN, `8` RST.
+So `flags=2` is a bare ACK, `flags=3` a SYN-ACK.
+
+### 6.3 A rule I added has no effect
+1. **Was it stored the way you think?** `sudo ./fw list`. Then look at the
+   raw bytes: `sudo bpftool map dump pinned /sys/fs/bpf/xdp_fw/port_rules`.
+   For `tcp 9000`: key `06 00 23 28` (proto 6, pad 0, port 0x2328 in network
+   order). If the port bytes are swapped (`28 23`), something converted twice.
+2. **Right direction?** Port rules match the *destination* port of *inbound*
+   packets (see section 2). Source rules match the *source* address of
+   inbound packets. Nothing filters outbound traffic.
+3. **Right protocol?** `fw add port tcp 53 drop` doesn't affect UDP DNS.
+4. **A more specific pass wins.** With `10.0.0.0/24 drop` and `10.0.0.2/32
+   pass`, traffic from 10.0.0.2 passes. Longest prefix wins, not
+   insertion order.
+5. **Is the firewall on the interface the traffic uses?** It's attached to
+   `veth0` only. Traffic to `127.0.0.1` uses `lo` and never sees it.
+6. **ICMP:** there are no ICMP rules; only a source rule can drop `ping`.
+7. **Fragments:** non-first fragments skip port rules (no L4 header). The
+   first fragment is still checked.
+
+### 6.4 A rule I deleted is still in effect
+`fw del` matches the **exact** stored key. `fw del src 10.0.0.2` (a /32) does
+not remove `10.0.0.0/24`. It prints `no such rule` and exits 1. Run
+`fw list` and delete exactly what's listed.
+
+### 6.5 `fw ct` shows entries marked `(expired)`
+Not a bug. Expiry is **lazy**: an entry is deleted only when the next packet
+of that flow looks it up (or when the LRU evicts it). `fw ct` computes TTL
+with the same `ct_timeout_s()` the kernel uses, so a negative TTL means "will
+be removed on the next touch".
+
+### 6.6 `fw ct` doesn't show my UDP / ping traffic
+Conntrack tracks **TCP only**. UDP is filtered by port rules but not
+tracked; ICMP is only counted.
+
+### 6.7 IPv6 traffic isn't filtered
+Known gap: everything that isn't IPv4 is passed (counted as `non_ipv4`) so
+that ARP keeps working. Planned fix: drop IPv6 by default, keep ARP.
+
+### 6.8 Connection states look wrong in `fw ct`
+- `pkts<` stays 0 for connections the host answers: TC egress not attached
+  (see 6.2).
+- Stuck in `SYN_RECV`: the initiator's final ACK wasn't seen; usually the
+  connection was aborted mid-handshake (it expires after 30 s).
+- `CLOSED` right after the SYN: the destination port is closed, so the host
+  answered with an RST. Expected.
+- Remember the state machine is **flags-only**; it doesn't validate sequence
+  numbers, so crafted packets with the right 4-tuple can move it.
+
+---
+
+## 7. CLI (`fw`) errors
+
+| Output | Exit code | Meaning |
+|---|---|---|
+| usage text | 2 | Wrong number/kind of arguments |
+| `invalid CIDR` / `invalid prefix length` / `invalid IPv4 address` | 2 | Bad `src` argument (prefix must be 0–32) |
+| `invalid port` | 2 | Port must be 1–65535 |
+| `invalid protocol` | 2 | Only `tcp` or `udp` |
+| `note: X has host bits set; using Y` | 0 | Not an error: the address was normalised to its network address |
+| `no such rule: ...` | 1 | `fw del` key not present (exact match) |
+| `cannot open /sys/fs/bpf/...` + hint | 1 | Not root, or not loaded (see section 5) |
+| `iteration failed: ...` | 0 | Listing aborted early; rare. Rerun |
+
+---
+
+## 8. Debugging techniques
+
+### 8.1 `bpf_printk` + trace pipe
+```bash
+sudo cat /sys/kernel/debug/tracing/trace_pipe       # or /sys/kernel/tracing/trace_pipe
+```
+Every `bpf_printk` call appears here, with CPU and timestamp. Currently the
+TCP pass path prints one line per packet. That's useful now, but too slow for
+benchmarks (it will go behind a debug flag). If the file doesn't exist:
+`sudo mount -t tracefs nodev /sys/kernel/tracing`.
+Limits: at most 3 format arguments; `%pI4` prints an IPv4 address from a
+pointer.
+
+### 8.2 Find out where a packet was dropped with tcpdump
+In generic XDP the program runs **before** the point where tcpdump copies
+packets on receive. So:
+```bash
+sudo ip netns exec test tcpdump -ni veth1 tcp port 9000    # what the client SENT
+sudo tcpdump -ni veth0 tcp port 9000                       # what XDP let THROUGH (+ what the host sent)
+```
+A packet visible on `veth1` (sent) but missing inbound on `veth0` was
+dropped by XDP. Then use the counter diff (section 3) to see which exit.
+If it's visible inbound on `veth0` but the application never gets it, the
+problem is above the firewall (no listener, the host's own iptables, etc.).
+
+### 8.3 Inspect maps directly
+```bash
+sudo bpftool map show pinned /sys/fs/bpf/xdp_fw/conntrack     # type, size, max_entries
+sudo bpftool map dump pinned /sys/fs/bpf/xdp_fw/stats         # raw counters
+sudo bpftool map dump pinned /sys/fs/bpf/xdp_fw/conntrack     # raw entries (with BTF: field names)
+```
+Since the object has BTF, `bpftool` prints keys and values as named struct
+fields. Comparing these to `fw ct` output catches parsing bugs in `fw`.
+
+### 8.4 Craft exact packets with hping3
+```bash
+sudo ip netns exec test hping3 -S -c 1 -p 9000 10.0.0.1   # one SYN
+sudo ip netns exec test hping3 -A -c 1 -p 9000 10.0.0.1   # one stray ACK (expect ct_invalid +1)
+sudo ip netns exec test hping3 -2 -c 1 -p 9001 10.0.0.1   # one UDP packet
+sudo ip netns exec test hping3 -1 -c 1 10.0.0.1           # one ICMP echo
+```
+Always use `-c 1` plus a counter diff: one packet in, one counter changed.
+
+### 8.5 Check what's really running
+```bash
+sudo bpftool prog show name xdp_fw          # id, load time, map ids
+sudo bpftool prog dump xlated name xdp_fw   # the instructions the verifier accepted
+```
+If `load time` is older than your last `make`, you're testing old code
+(see section 4).
+
+---
+
+## 9. Full manual reset
+
+When state is confused (crash mid-load, manual experiments), remove
+everything by hand, then start clean:
+```bash
+sudo ./fw unload veth0                                   # try the normal way first
+sudo ip link set dev veth0 xdpgeneric off                # any XDP program
+sudo tc filter del dev veth0 egress pref 1               # our TC filter (priority 1)
+sudo tc qdisc del dev veth0 clsact                       # the clsact hook itself
+sudo rm -rf /sys/fs/bpf/xdp_fw                           # pinned maps
+sudo ./setup_net.sh                                      # recreate the network (also resets the above)
+make && sudo ./fw load veth0
+```
+`setup_net.sh` deletes and recreates the veth pair, which by itself
+detaches every program on it. The pinned maps live on bpffs, not on the
+interface, so the `rm` (or `fw unload`) is still needed.

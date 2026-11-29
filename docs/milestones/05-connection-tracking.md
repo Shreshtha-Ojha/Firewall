@@ -1,6 +1,6 @@
 # Milestone 5 — Connection tracking (stateful filtering)
 
-**Status:** in progress.
+**Status:** done (all four steps tested on veth0, 2026-11-29).
 - Step 1 — conntrack table, normalised flow key, XDP records TCP flows from a
   SYN (observe only), `fw conntrack`: done, tested on veth0.
 - Step 2 — TC egress program feeds the same table (see our outgoing packets):
@@ -8,8 +8,11 @@
 - Step 3 — TCP state machine (flags-based), updated lock-free with
   compare-and-swap: done, tested on veth0.
 - Step 4 — enforcement (drop TCP of unknown connections) + per-state idle
-  timeouts with lazy expiry: **implemented and compiles; NOT yet tested**
-  (test plan below — first thing next session).
+  timeouts with lazy expiry: done, tested on veth0 (all five checks of the
+  step 4 test plan passed).
+
+If something breaks, start with [../TROUBLESHOOTING.md](../TROUBLESHOOTING.md),
+section 6.2 ("`ct_invalid` rises") in particular.
 
 ## Goal
 
@@ -445,6 +448,11 @@ and the host compiler.
   `bpf_tc_hook_create` on the next load gets `EEXIST` (accepted by our code)
   and libbpf logs the kernel's extack text anyway. Fix: mute libbpf around
   that call too; non-`EEXIST` errors are still reported by `fw`.
+- Step 4: no verifier or load errors, and all five test checks passed first
+  time. The one load-time trap is that `STAT_MAX` grew by two counters
+  (`ct_invalid`, `ct_expired`), so the old pinned `stats` map no longer
+  matches the new definition: `fw unload` must run before `fw load`, or
+  libbpf refuses to reuse the pin.
 
 ## Known limitations (addressed in later steps)
 
@@ -454,7 +462,8 @@ and the host compiler.
 - ~~Entries never expire~~ — step 4 (lazy, per-state timeouts).
 - Strict pickup: reloading the firewall breaks connections already open.
 - Timeouts are compile-time constants (not configurable at runtime yet).
-- UDP isn't tracked (UDP parsing is still the milestone 2 exercise).
+- UDP isn't tracked: UDP is parsed and filtered by port rules (milestone 2/3),
+  but has no conntrack entries.
 
 ## How to test it
 
@@ -528,7 +537,7 @@ compatibility, not what the bytes mean. `ct_entry` kept its 40-byte size but
 gained a `state` field, so reusing old pins would silently mix layouts —
 always `fw unload` after changing a shared struct.
 
-### Step 4: enforcement and timeouts (NOT yet run)
+### Step 4: enforcement and timeouts (run 2026-11-29: all passed)
 
 Needs `hping3` to craft packets (also used in milestone 8):
 ```bash
@@ -559,6 +568,22 @@ sudo ip netns exec test sh -c '(sleep 5; echo late) | nc 10.0.0.1 9003' &
 sleep 1; sudo ./fw unload veth0; sudo ./fw load veth0
 sleep 6; sudo ./fw stats     # expected: "late" never printed; ct_invalid increased
 ```
+Clean up the hung client from check 5 afterwards:
+`sudo pkill -f 'nc 10.0.0.1 9003'; kill %1`.
+
+What each check proves, and what a failure would point to:
+
+| Check | Proves | If it fails, look at |
+|---|---|---|
+| 1. normal connections | Handshake is tracked in both directions; legitimate traffic isn't dropped | `ct_invalid` rising → the reply direction isn't recorded: is `tc_egress` attached (`tc filter show dev veth0 egress`)? Is `src_is_lo` / `orig_is_lo` direction logic right? |
+| 2. stray ACKs | Enforcement: no entry + not a SYN → drop | Replies arrive → `ct_track` returned 1 for an untracked ACK; check the `unknown:` branch's SYN-without-ACK test |
+| 3. bare SYN | New connections are allowed and create an entry | No entry → `BPF_NOEXIST` insert failed, or the port/source rules dropped it first (`dropped` counter) |
+| 4. timeouts | `ct_timeout_s()` is applied and displayed consistently | No `(expired)` → `last_seen_ns` keeps being refreshed (traffic still flowing?) or clock mismatch: both sides must use `CLOCK_MONOTONIC` |
+| 5. strict pickup | An empty table doesn't adopt mid-stream connections | "late" printed → something created an entry from a non-SYN packet |
+
+The general method for any failure is in
+[TROUBLESHOOTING.md](../TROUBLESHOOTING.md) section 3: diff `fw stats`
+around a single `hping3 -c 1` packet to see which exit it took.
 
 ## Viva / interview questions
 

@@ -66,6 +66,10 @@ matches no rule: pass it (allow) or drop it (deny).
 **ELF section** — A named region inside a compiled object file. BPF loaders
 use section names (`xdp`, `.maps`, `license`) to find programs and maps.
 
+**Ephemeral port** — The random high port (e.g. 40000–60999) the OS picks for
+the client side of a connection. Replies to a client come back *to* its
+ephemeral port, which is why destination-port rules don't block them.
+
 **EtherType** — 16-bit Ethernet header field (`h_proto`) naming the payload
 protocol: `0x0800` IPv4, `0x86DD` IPv6, `0x0806` ARP.
 
@@ -87,6 +91,10 @@ average lookup; only inserted keys use memory.
 
 **Hook point** — A place in the kernel where a BPF program can be attached and
 run (XDP, TC, kprobes, ...).
+
+**hping3** — A command-line packet crafter: sends TCP/UDP/ICMP packets with
+chosen flags (`-S` SYN, `-A` ACK, `-2` UDP, `-1` ICMP). Used to test
+individual firewall paths and, later, to generate floods.
 
 **Internal map** — A map libbpf creates automatically for a BPF object's
 global data sections (`.rodata`, `.data`, `.bss`), named `<object>.<section>`.
@@ -196,7 +204,18 @@ through (handshake, established, closing), driven by SYN/ACK/FIN/RST flags.
 **TC (traffic control)** — Linux's layer for classifying, queueing and
 shaping packets on ingress and egress; hosts TC BPF programs.
 
+**tcpdump** — Captures and prints packets on an interface. In generic XDP,
+receive-side capture happens after the XDP program, so packets XDP dropped
+are invisible to tcpdump on that interface.
+
 **TCX** — Newer (kernel 6.6+) `bpf_link`-based way to attach TC BPF programs.
+
+**Trace pipe (tracefs)** — `/sys/kernel/debug/tracing/trace_pipe`: a
+kernel file that streams `bpf_printk` output. Reading it consumes the lines.
+
+**Verifier log** — The verifier's step-by-step trace of a rejected program,
+printed by libbpf on load failure. The last lines say which instruction was
+rejected and why.
 
 **veth pair** — Two virtual Ethernet interfaces connected like a cable.
 
