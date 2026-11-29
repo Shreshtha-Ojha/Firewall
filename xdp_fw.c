@@ -320,12 +320,14 @@ int xdp_fw(struct xdp_md *ctx)
         break;
     }
     case IPPROTO_UDP: {
-        // TODO(you): parse the UDP header the same way as TCP above.
-        //  - lay a struct udphdr over l4
-        //  - bounds-check it before reading any field
-        //  - count(STAT_UDP), and bpf_printk the ports like the TCP case
-        //  - apply port rules exactly like the TCP case, with IPPROTO_UDP
-        // Note: struct udphdr's port fields are also named source / dest.
+        struct udphdr *udp = l4;
+        if ((void *)(udp + 1) > data_end)
+            goto malformed;
+        count(STAT_UDP);
+        if (port_rule_drops(IPPROTO_UDP, udp->dest)) {
+            count(STAT_DROPPED);
+            return XDP_DROP;
+        }
         break;
     }
     case IPPROTO_ICMP:

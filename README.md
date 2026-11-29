@@ -10,8 +10,8 @@ iptables and nftables.
 | # | Milestone | Status |
 |---|---|---|
 | 1 | Toolchain + XDP packet counter | Done |
-| 2 | Safe packet parsing (Ethernet → IPv4 → TCP/UDP) | Done except UDP (open exercise) |
-| 3 | Stateless rules in BPF maps | Done (CIDR source + TCP port rules; UDP port rules need UDP parsing) |
+| 2 | Safe packet parsing (Ethernet → IPv4 → TCP/UDP) | Done; UDP written, not yet tested |
+| 3 | Stateless rules in BPF maps | Done (CIDR source + TCP port rules); UDP port rules written, not yet tested |
 | 4 | User-space control CLI | Done except `fw del` (open exercise) |
 | 5 | Connection tracking | Steps 1–3 done (both directions, TCP state machine); step 4 (enforcement + timeouts) implemented, **not yet tested** |
 | 6 | SYN-flood mitigation + rate limiting | — |
@@ -21,8 +21,9 @@ iptables and nftables.
 | 10 | Report, diagrams, demo video | — |
 
 ### Next session: fix known weak points before milestone 6
-1. **UDP is unfiltered.** The UDP case in `xdp_fw.c` is still a TODO, so
-   `fw add port udp …` is accepted but has no effect. (Exercise.)
+1. ~~UDP is unfiltered~~: UDP parsing + port rules written (2026-11-29);
+   **test it**: `fw add port udp 9001 drop`, then send with
+   `nc -u` from the netns. Expect the `udp` and `dropped` counters to rise.
 2. **`fw del` not implemented.** (Exercise.)
 3. **Milestone 5 step 4 is untested**, and it's the first code that drops
    traffic based on state. Run the test plan in

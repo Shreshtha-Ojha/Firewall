@@ -1,7 +1,7 @@
 # Milestone 2 — Verifier-safe packet parsing (Ethernet → IPv4 → TCP/UDP)
 
 **Status:** Ethernet, IPv4 and TCP parsing done and tested on veth0.
-UDP parsing is an open exercise (`TODO(you)` in `xdp_fw.c`).
+UDP parsing written by the user (2026-11-29): compiles, **not yet tested**.
 
 ## Goal
 
@@ -173,6 +173,26 @@ Stats keys: 0 non-IPv4, 1 TCP, 2 UDP, 3 ICMP, 4 other L4, 5 malformed,
 6 dropped (added in milestone 3).
 
 ## Your exercise: UDP
+
+**Done (2026-11-29), not yet tested.** The user's implementation:
+```c
+case IPPROTO_UDP: {
+    struct udphdr *udp = l4;
+    if ((void *)(udp + 1) > data_end)
+        goto malformed;
+    count(STAT_UDP);
+    if (port_rule_drops(IPPROTO_UDP, udp->dest)) {
+        count(STAT_DROPPED);
+        return XDP_DROP;
+    }
+    break;
+}
+```
+It has no `bpf_printk` on purpose (per-packet cost, see README weak point 4)
+and no `ct_track`: the conntrack table is TCP-only, and UDP has no SYN to
+create entries with, so tracking UDP would be a separate design.
+
+Original exercise text:
 
 In the `IPPROTO_UDP` case: cast `l4` to `struct udphdr *`, bounds-check it,
 `count(STAT_UDP)`, and print ports like the TCP case. Test with:

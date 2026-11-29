@@ -4,8 +4,8 @@
 - Step 1 — exact source-IP blocklist (hash map): done, later replaced by step 2.
 - Step 2 — CIDR source rules (LPM trie): done, tested.
 - Step 3 — protocol + destination-port rules (hash map), malformed → DROP,
-  non-first fragments skip L4: implemented for TCP; UDP pending the
-  milestone 2 exercise.
+  non-first fragments skip L4: done for TCP (tested). UDP port rules now
+  wired in via the milestone 2 exercise (compiles, not yet tested).
 
 ## Goal
 

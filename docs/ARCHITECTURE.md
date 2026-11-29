@@ -1,6 +1,6 @@
 # Architecture
 
-_Current as of milestone 5, step 4 (implemented, not yet tested). UDP parsing and `fw del` are open exercises._
+_Current as of milestone 5, step 4 (implemented, not yet tested). UDP parsing written, untested; `fw del` is an open exercise._
 
 ## Components
 
@@ -71,7 +71,11 @@ flowchart TD
     P -- no --> CT{ct_track: live entry,<br/>or new SYN?}
     CT -- yes --> TP[update/create entry<br/>XDP_PASS]
     CT -- no --> CI[stats.ct_invalid++<br/>XDP_DROP]
-    F -- UDP --> U[TODO: parse UDP<br/>+ port rules<br/>XDP_PASS]
+    F -- UDP --> UH{UDP header<br/>in bounds?}
+    UH -- no --> M
+    UH -- yes --> UC[stats.udp++] --> UP{port_rules&#91;UDP, dport&#93;<br/>== DROP?}
+    UP -- yes --> X
+    UP -- no --> UPASS[XDP_PASS]
     F -- ICMP --> I[stats.icmp++<br/>XDP_PASS]
     F -- other --> O[stats.other_l4++<br/>XDP_PASS]
 ```
@@ -121,5 +125,5 @@ connection the host opens on egress is recognised when replies arrive at XDP.
 
 ## Not yet built
 
-UDP parsing (M2 exercise), `fw del` (M4 exercise), SYN-flood/rate limiting (M6),
+`fw del` (M4 exercise), SYN-flood/rate limiting (M6),
 dashboard (M7), attack demo (M8), benchmarks (M9).
