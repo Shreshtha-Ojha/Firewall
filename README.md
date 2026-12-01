@@ -86,7 +86,7 @@ sudo ./fw ct --json   # summary: totals by state, top 5 initiators with half-ope
 
 ```bash
 make                  # as your user
-sudo tests/run.sh     # ~30 s, ~151 checks: recreates the network, sends known packets, checks counters
+sudo tests/run.sh     # ~30 s, ~159 checks: recreates the network, sends known packets, checks counters
 ```
 Exit code 0 = everything passed. On failure it prints which counters moved
 instead; see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
