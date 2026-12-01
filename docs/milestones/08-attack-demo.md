@@ -6,7 +6,7 @@
 - **Step 2: first run, and a firewall bug it exposed**: the half-open cap
   didn't cover entries created while it was off. Fixed 2026-12-01
   (`tests/run.sh` section 23; full suite 159/159).
-- Step 3: a recording-ready setup (terminal + dashboard side by side) and a
+- Step 3 (next): a recording-ready setup (terminal + dashboard side by side) and a
   short script of what to say, for the demo video (milestone 10).
 
 ---
@@ -276,6 +276,13 @@ Written *before* the fix, reproducing the bug deterministically:
   source the rate limit lets through. Every one of them now meets the cap
   check and is refused, instead of 0/s before. New connections 5.0/s: the
   user's 5 connects per second (the flood creates none).
+- Terminal, same rerun: phase 3 shows one `FAILING 0/1` line (the second
+  in which the limits are switched and the listener restarts), then
+  **`OK 5/5`, median 0.2–0.3 ms, for all 15 remaining lines** (first run:
+  OK for ~4 s, then FAILING). Phase 4: one `DEGRADED 1/2`, then `FAILING`
+  for the rest, as predicted: 8 sources × 256 half-open > 384.
+
+All five phases now behave as captioned.
 
 ### Problems hit
 
