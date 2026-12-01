@@ -17,7 +17,7 @@ iptables and nftables.
 | 5.5 | Hardening: debug flag, IPv6 policy, loose pickup, automated tests | Done |
 | 6 | SYN-flood mitigation + rate limiting | Done (per-source SYN rate limit, half-open cap, flood demo with measurements) |
 | 7 | Live web dashboard | Done (`fw stats/list/ct --json`, SSE server, page with drops, traffic, conntrack, settings) |
-| 8 | Attack demo | — |
+| 8 | Attack demo | Step 1 written (`demo/attack_demo.sh`) |
 | 9 | Benchmarks vs iptables/nftables | — |
 | 10 | Report, diagrams, demo video | — |
 
@@ -106,6 +106,18 @@ cap), and every counter in a table; light and dark mode. Data is pushed once a s
 Events); the server listens on 127.0.0.1 only. Run `demo/syn_flood.sh` in
 another terminal to watch a flood being dropped. API: `GET /api/stats` (latest snapshot), `GET /events` (stream).
 
+## Attack demo
+
+```bash
+sudo dashboard/server.py                 # terminal 1: http://localhost:8080/
+sudo demo/attack_demo.sh [--step]        # terminal 2: 5 captioned phases, ~80 s
+```
+Baseline → SYN flood with the firewall's limits off (the real user is
+locked out) → limits on (flood dropped in XDP, user back) → flood from 8
+spoofed sources (locked out again) → Linux SYN cookies as the backstop.
+A status line per second shows the real user's connects; everything it
+changes is restored on exit. Details: [milestone 8](docs/milestones/08-attack-demo.md).
+
 ## SYN-flood demo
 
 ```bash
@@ -129,7 +141,8 @@ firewall vs 8 spoofed sources. See [results](#results).
   [5](docs/milestones/05-connection-tracking.md) ·
   [5.5](docs/milestones/05.5-hardening.md) ·
   [6](docs/milestones/06-syn-flood-and-rate-limiting.md) ·
-  [7](docs/milestones/07-live-dashboard.md)
+  [7](docs/milestones/07-live-dashboard.md) ·
+  [8](docs/milestones/08-attack-demo.md)
 
 ## Results
 
