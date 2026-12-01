@@ -12,7 +12,7 @@
   table. Written 2026-12-01; checked in the browser against simulated data
   and the real firewall (hping3 flood: ~350K SYN/s shown as dropped by the
   SYN rate limit; reloads shown as gaps; unload shown as "Firewall not
-  loaded"). Full `tests/run.sh` result not yet recorded.
+  loaded"). Done (`tests/run.sh` section 20; full suite 143/143).
 - Step 4: more data: settings and a conntrack summary (connections by state,
   top sources) as JSON. Planned.
 
