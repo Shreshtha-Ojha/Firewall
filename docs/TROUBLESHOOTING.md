@@ -427,10 +427,11 @@ page receives.
   another server already listens on 8080 (`ss -ltnp 'sport = :8080'`); stop it
   or use `--port`.
 - **`run as root (fw reads BPF maps)`:** start it with `sudo`.
-- **Browser on Windows can't open `http://localhost:8080/`:** WSL2 forwards
-  localhost by default; if it's disabled (`localhostForwarding=false` in
-  `.wslconfig`) open `http://<WSL IP>:8080/` won't work either, because the
-  server binds 127.0.0.1 only on purpose. Re-enable forwarding.
+- **Browser on Windows can't open `http://localhost:8080/`:** WSL2
+  forwards localhost to Windows by default. If that's turned off
+  (`localhostForwarding=false` in `%UserProfile%\.wslconfig`), turn it back
+  on and restart WSL (`wsl --shutdown`). Using the WSL VM's IP address instead
+  won't work: the server deliberately listens on 127.0.0.1 only.
 - **"Settings and rules" or "Connection tracking" shows `fw list: …` /
   `fw ct: …`:** that one `fw` call failed (the counters still work); the
   message is fw's own stderr. Usually a stale `./fw` built before step 4:
