@@ -84,7 +84,7 @@ sudo ./fw ct      # tracked TCP connections: state, packets, age, idle, ttl
 
 ```bash
 make                  # as your user
-sudo tests/run.sh     # ~30 s, ~130 checks: recreates the network, sends known packets, checks counters
+sudo tests/run.sh     # ~30 s, ~136 checks: recreates the network, sends known packets, checks counters
 ```
 Exit code 0 = everything passed. On failure it prints which counters moved
 instead; see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).

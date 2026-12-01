@@ -2,7 +2,7 @@
 
 **Status:** in progress.
 - **Step 1: machine-readable counters (`fw stats --json`)**: done
-  2026-12-01 (`tests/run.sh` section 19).
+  2026-12-01 (`tests/run.sh` section 19; full suite 136/136).
 - Step 2: dashboard server: polls `fw stats --json` once a second and pushes
   each snapshot to browsers (Server-Sent Events), localhost only. Planned.
 - Step 3: the web page: live counters and per-second rate charts (traffic,
