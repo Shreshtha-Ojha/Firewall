@@ -794,6 +794,15 @@ selection in it survives.
 
 ### Problems hit
 
+- **"Only zeros" again.** For the second time the page was opened with the
+  firewall loaded and no traffic on veth0, and looked broken. Two fixes:
+  `demo/traffic.sh` generates continuous, varied traffic from the netns
+  (ping 5/s, a TCP connection attempt and a UDP datagram every second, and a
+  4 s SYN flood from spoofed 10.0.0.100 every 20 s) **without** touching the
+  firewall, so the history stays continuous; and the page itself now says
+  "No traffic on veth0 for N s. Generate some with: sudo demo/traffic.sh"
+  when every rate has been 0 for 10 s. Lesson: an empty state should explain
+  itself; a screen of zeros is indistinguishable from a broken pipeline.
 - Testing the nested `python3 -c` inside `sh -c` in `tests/run.sh` (three
   levels of quoting) before it ever runs as root: the section was extracted
   and run against a stub `fw` that prints the expected JSON, which caught
@@ -807,6 +816,7 @@ sudo ./fw load veth0
 sudo ./fw list --json | python3 -m json.tool
 sudo ./fw add src 10.9.0.0/16 drop && sudo ./fw set syn-rate 50
 sudo dashboard/server.py           # page: card "Settings and rules" shows both within ~1 s
+sudo demo/traffic.sh               # another terminal: counters and charts move
 sudo tests/run.sh                  # sections 20 and 21
 ```
 

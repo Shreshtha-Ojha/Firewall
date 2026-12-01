@@ -199,6 +199,8 @@ let prev = null;        // last good snapshot {t, stats}
 let history = [];       // {t, rates} or {t, gap: true}
 let lastRates = null;
 let resetNote = "";
+let quietSince = null;    // mono_ns since when every rate has been 0
+const QUIET_HINT_NS = 10e9;
 
 // ---------- formatting ----------
 function fmt(v) {
@@ -263,11 +265,18 @@ function onSnapshot(snap) {
       for (const [k] of COUNTERS) rates[k] = (stats[k] - prev.stats[k]) / dt;
       history.push({ t, rates });
       lastRates = rates;
+      const quiet = COUNTERS.every(([k]) => rates[k] === 0);
+      quietSince = quiet ? (quietSince ?? t) : null;
     }
   }
   prev = { t, stats };
   history = history.filter(p => p.t >= t - WINDOW_NS);
-  document.getElementById("note").textContent = resetNote;
+  // All zeros for a while almost always means "no traffic", not "broken".
+  const hint = quietSince != null && t - quietSince >= QUIET_HINT_NS
+    ? "No traffic on veth0 for " + Math.round((t - quietSince) / 1e9) +
+      " s. Generate some with: sudo demo/traffic.sh"
+    : "";
+  document.getElementById("note").textContent = [resetNote, hint].filter(Boolean).join(" ");
   renderAll(stats);
   renderConfig(snap);
 }

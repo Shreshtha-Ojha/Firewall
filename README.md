@@ -96,6 +96,7 @@ Coverage is listed in [milestone 5.5, step 4](docs/milestones/05.5-hardening.md#
 ```bash
 sudo ./fw load veth0
 sudo dashboard/server.py        # then open http://localhost:8080/ (works from the Windows browser on WSL2)
+sudo demo/traffic.sh            # another terminal: ping, TCP, UDP + a short SYN flood every 20 s (Ctrl-C stops)
 ```
 Shows firewall status, drops per second (and the main reason), drops by
 reason and traffic by protocol over the last 60 s, current settings and

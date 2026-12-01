@@ -73,3 +73,4 @@
 | 2026-12-01 | `fw list --json` built from the same `list_*` functions as the text output, writing to a `FILE *` (stdout or `open_memstream`) | Text and JSON can't drift; JSON printed only when complete |
 | 2026-12-01 | JSON settings carry the effective value + `default` flag + human `text`, not the stored 0/0xFFFFFFFF encoding | Consumers don't need to know the internal "0 = default" convention |
 | 2026-12-01 | Dashboard stays read-only (no buttons to change settings) | A root process executing HTTP-supplied commands needs auth/CSRF/validation; out of scope |
+| 2026-12-01 | `demo/traffic.sh` for dashboard viewing: varied traffic + periodic short flood, never touches the firewall; page hints at it after 10 s of all-zero rates | An idle lab shows only zeros, which looked like a bug twice; reloading (as syn_flood.sh does) would break the history |
