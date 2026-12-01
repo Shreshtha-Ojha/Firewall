@@ -31,7 +31,7 @@ flowchart LR
     L -- pin --> P["/sys/fs/bpf/xdp_fw/{stats,src_rules,port_rules,conntrack,config}"]
     L -- "bpf_xdp_attach (netlink)" --> V[veth0 XDP hook]
     L -- "bpf_tc_attach (clsact egress)" --> TE[veth0 TC egress]
-    S["fw stats"] -- bpf_obj_get --> P
+    S["fw stats [--json]"] -- bpf_obj_get --> P
     P -. refers to .-> K
     U["fw unload veth0"] -- detach + unlink pins --> V
     U -- detach our filter --> TE
@@ -168,7 +168,7 @@ Changing it requires a reload.
 
 ## Not yet built
 
-Dashboard (M7), attack demo (M8), benchmarks (M9).
+Dashboard web server and page (M7 steps 2+), attack demo (M8), benchmarks (M9).
 
 ## Defence in layers (measured, milestone 6 step 3)
 

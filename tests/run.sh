@@ -499,6 +499,34 @@ check_exit "halfopen-max 0 rejected" 2 "$FW" set halfopen-max 0
 check "set halfopen-max default" "$FW" set halfopen-max default
 
 # ---------------------------------------------------------------------------
+section "19. fw stats --json"
+# ---------------------------------------------------------------------------
+# Same counters as the text output. Background traffic (ARP, IPv6 router
+# solicitations) can move counters between two calls, so instead of
+# equality: text before <= json <= text after, for every counter.
+"$FW" stats >"$TMP/t1"; "$FW" stats --json >"$TMP/j" 2>&1; "$FW" stats >"$TMP/t2"
+check "json: one line, parses, same counters, values between two text snapshots" \
+    python3 -c '
+import json, sys
+def text(p):
+    return {k: int(v) for k, v in (l.split() for l in open(p))}
+lines = open(sys.argv[2]).read().splitlines()
+assert len(lines) == 1, f"{len(lines)} lines"
+j = json.loads(lines[0])
+assert set(j) == {"mono_ns", "stats"}, sorted(j)
+assert isinstance(j["mono_ns"], int) and j["mono_ns"] > 0
+a, b, s = text(sys.argv[1]), text(sys.argv[3]), j["stats"]
+assert list(s) == list(a), "names/order differ from text output"
+for k in s:
+    assert a[k] <= s[k] <= b[k], f"{k}: {a[k]} <= {s[k]} <= {b[k]} fails"
+' "$TMP/t1" "$TMP/j" "$TMP/t2"
+check "json: mono_ns increases between calls" sh -c "
+    a=\$($FW stats --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"mono_ns\"])')
+    b=\$($FW stats --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"mono_ns\"])')
+    [ \"\$b\" -gt \"\$a\" ]"
+check_exit "stats with unknown option rejected" 2 "$FW" stats --xml
+
+# ---------------------------------------------------------------------------
 printf '\n%s%d passed, %d failed, %d skipped%s  (%ds)\n' \
     "$B" "$PASSED" "$FAILED" "$SKIPPED" "$N" "$SECONDS"
 if ((FAILED)); then

@@ -304,22 +304,46 @@ static int open_pinned(const char *map)
     return fd;
 }
 
-static int cmd_stats(void)
+// fw stats [--json]
+// Text: one "name value" line per counter (read by tests/run.sh).
+// JSON: one object on one line, for programs (the dashboard):
+//   {"mono_ns": N, "stats": {"non_ipv4": N, "tcp": N, ...}}
+// mono_ns is CLOCK_MONOTONIC (the clock bpf_ktime_get_ns() uses), read right
+// after the counters, so a reader can compute rates as d(count) / d(mono_ns)
+// with this tool's timing instead of its own request timing.
+// All counters are read before anything is printed: on an error the output
+// is empty, never half a JSON object.
+static int cmd_stats(int json)
 {
     int fd = open_pinned("stats");
     if (fd < 0)
         return 1;
 
+    __u64 vals[STAT_MAX];
     for (__u32 i = 0; i < STAT_MAX; i++) {
-        __u64 val = 0;
-        if (bpf_map_lookup_elem(fd, &i, &val)) {
+        if (bpf_map_lookup_elem(fd, &i, &vals[i])) {
             fprintf(stderr, "lookup of stat %u failed: %s\n", i, strerror(errno));
             close(fd);
             return 1;
         }
-        printf("%-17s %llu\n", stat_names[i], (unsigned long long)val);
     }
     close(fd);
+
+    if (!json) {
+        for (__u32 i = 0; i < STAT_MAX; i++)
+            printf("%-17s %llu\n", stat_names[i], (unsigned long long)vals[i]);
+        return 0;
+    }
+
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    // Counter names are fixed C identifiers (no quotes or backslashes), so
+    // they need no JSON escaping.
+    printf("{\"mono_ns\": %llu, \"stats\": {",
+           (unsigned long long)ts.tv_sec * 1000000000ULL + (unsigned long long)ts.tv_nsec);
+    for (__u32 i = 0; i < STAT_MAX; i++)
+        printf("%s\"%s\": %llu", i ? ", " : "", stat_names[i], (unsigned long long)vals[i]);
+    printf("}}\n");
     return 0;
 }
 
@@ -793,7 +817,7 @@ static void usage(const char *prog)
             "usage:\n"
             "  %s load <ifname> [--debug]\n"
             "  %s unload <ifname>\n"
-            "  %s stats\n"
+            "  %s stats [--json]\n"
             "  %s add src <a.b.c.d/len> <drop|pass>\n"
             "  %s add port <tcp|udp> <port> <drop|pass>\n"
             "  %s del src <a.b.c.d/len>\n"
@@ -817,7 +841,9 @@ int main(int argc, char **argv)
     if (argc == 3 && !strcmp(argv[1], "unload"))
         return cmd_unload(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "stats"))
-        return cmd_stats();
+        return cmd_stats(0);
+    if (argc == 3 && !strcmp(argv[1], "stats") && !strcmp(argv[2], "--json"))
+        return cmd_stats(1);
     if (argc >= 2 && !strcmp(argv[1], "add"))
         return cmd_add(argc - 2, argv + 2);
     if (argc >= 2 && !strcmp(argv[1], "del"))

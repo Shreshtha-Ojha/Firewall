@@ -162,6 +162,10 @@ and UDP headers to detect corruption (RFC 1071).
 40-byte base header and optional extension headers chained before TCP/UDP.
 EtherType `0x86DD`. Not parsed by this firewall; dropped by default.
 
+**JSON (JavaScript Object Notation)** — A text format for structured data
+(`{"name": value, ...}`), readable by every language. `fw stats --json`
+emits it so programs don't have to parse the human-oriented text output.
+
 **JIT (Just-In-Time compilation)** — Translating BPF bytecode to native machine
 code at load time for speed.
 

@@ -16,7 +16,7 @@ iptables and nftables.
 | 5 | Connection tracking | Done (both directions, TCP state machine, enforcement, per-state timeouts) |
 | 5.5 | Hardening: debug flag, IPv6 policy, loose pickup, automated tests | Done |
 | 6 | SYN-flood mitigation + rate limiting | Done (per-source SYN rate limit, half-open cap, flood demo with measurements) |
-| 7 | Live web dashboard | — |
+| 7 | Live web dashboard | Step 1 done (`fw stats --json`) |
 | 8 | Attack demo | — |
 | 9 | Benchmarks vs iptables/nftables | — |
 | 10 | Report, diagrams, demo video | — |
@@ -75,6 +75,7 @@ sudo ./fw set syn-rate 100             # new-connection SYNs per second per sour
 sudo ./fw set syn-burst 200            # SYNs a source may send back-to-back (default 200)
 sudo ./fw set halfopen-max 256         # unfinished handshakes a source may hold (default 256; off = no cap)
 sudo ./fw list
+sudo ./fw stats --json   # same counters as one JSON line + CLOCK_MONOTONIC timestamp (for programs)
 sudo ./fw stats   # non_ipv4 tcp udp icmp other_l4 malformed dropped fragment ct_new ct_invalid ct_expired ipv6_dropped ct_adopted syn_limited halfopen_limited
 sudo ./fw ct      # tracked TCP connections: state, packets, age, idle, ttl
 ```
@@ -111,7 +112,8 @@ firewall vs 8 spoofed sources. See [results](#results).
   [4](docs/milestones/04-control-cli.md) ·
   [5](docs/milestones/05-connection-tracking.md) ·
   [5.5](docs/milestones/05.5-hardening.md) ·
-  [6](docs/milestones/06-syn-flood-and-rate-limiting.md)
+  [6](docs/milestones/06-syn-flood-and-rate-limiting.md) ·
+  [7](docs/milestones/07-live-dashboard.md)
 
 ## Results
 

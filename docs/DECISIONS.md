@@ -59,3 +59,6 @@
 | 2026-12-01 | Flood demo is not part of `tests/run.sh` | Slow, CPU-heavy and timing-dependent; the suite checks deterministic counter deltas |
 | 2026-12-01 | `fw load` mounts bpffs at `/sys/fs/bpf` if it isn't mounted (checked with `statfs` / `BPF_FS_MAGIC`) | WSL restarts can leave it unmounted; the error from libbpf is misleading; bpftool does the same |
 | 2026-12-01 | Keep per-source limits as default defence and rely on SYN cookies as backstop; no global cap yet | Measured: per-source limits fully protect against one source but N spoofed sources get N× the allowance |
+| 2026-12-01 | Dashboard reads data through `fw stats --json` (one JSON object per line), not by opening maps itself | One place knows map layouts and counter names (`fw.c` + `fw_common.h`); the dashboard stays a plain consumer in any language |
+| 2026-12-01 | `fw stats --json` carries a `mono_ns` (CLOCK_MONOTONIC) timestamp and nests counters under `"stats"` | Rates = Δcount/Δmono_ns use the reader-independent clock; nesting leaves room for more fields without breaking readers |
+| 2026-12-01 | `fw stats` reads every counter before printing anything | An error yields empty output, never half a JSON object |
