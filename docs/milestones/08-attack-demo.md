@@ -4,8 +4,8 @@
 - **Step 1: scripted, captioned demo (`demo/attack_demo.sh`)**: done
   2026-12-01 (first run below).
 - **Step 2: first run, and a firewall bug it exposed**: the half-open cap
-  didn't cover entries created while it was off. Fix + regression test
-  (`tests/run.sh` section 23) written 2026-12-01; not yet run as root.
+  didn't cover entries created while it was off. Fixed 2026-12-01
+  (`tests/run.sh` section 23; full suite 159/159).
 - Step 3: a recording-ready setup (terminal + dashboard side by side) and a
   short script of what to say, for the demo video (milestone 10).
 
@@ -267,6 +267,15 @@ Written *before* the fix, reproducing the bug deterministically:
    **2 counted**. (Without the fix: `halfopen_limited +0`, 0 counted.)
 3. The same 5 again → `halfopen_limited +3` (the 2 counted pass as
    retransmits; the 3 uncounted are still refused).
+
+### After the fix (2026-12-01)
+
+- `tests/run.sh`: 159/159, including section 23.
+- Demo rerun, dashboard during phase 3: drops ~528K/s, all by the SYN rate
+  limit, and now **half-open cap 100/s**, exactly the 100 SYN/s per
+  source the rate limit lets through. Every one of them now meets the cap
+  check and is refused, instead of 0/s before. New connections 5.0/s: the
+  user's 5 connects per second (the flood creates none).
 
 ### Problems hit
 
