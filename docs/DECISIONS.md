@@ -62,3 +62,7 @@
 | 2026-12-01 | Dashboard reads data through `fw stats --json` (one JSON object per line), not by opening maps itself | One place knows map layouts and counter names (`fw.c` + `fw_common.h`); the dashboard stays a plain consumer in any language |
 | 2026-12-01 | `fw stats --json` carries a `mono_ns` (CLOCK_MONOTONIC) timestamp and nests counters under `"stats"` | Rates = Δcount/Δmono_ns use the reader-independent clock; nesting leaves room for more fields without breaking readers |
 | 2026-12-01 | `fw stats` reads every counter before printing anything | An error yields empty output, never half a JSON object |
+| 2026-12-01 | Dashboard server in Python stdlib (`ThreadingHTTPServer`), one poller thread running `fw stats --json`, snapshots pushed with SSE | No dependencies; one fw call per interval regardless of tabs; SSE is one-way plain HTTP with auto-reconnect (WebSockets unnecessary) |
+| 2026-12-01 | Dashboard server binds 127.0.0.1 only, no bind option, fixed fw argv without a shell | It runs as root; network exposure should need a code change |
+| 2026-12-01 | fw failures become `{"error": ...}` snapshots instead of ending the stream | The page can show why there's no data and recovers automatically |
+| 2026-12-01 | Server forwards raw counters; the page computes rates and handles resets | Keeps the server trivial; rates and totals both needed in the page |

@@ -16,7 +16,7 @@ iptables and nftables.
 | 5 | Connection tracking | Done (both directions, TCP state machine, enforcement, per-state timeouts) |
 | 5.5 | Hardening: debug flag, IPv6 policy, loose pickup, automated tests | Done |
 | 6 | SYN-flood mitigation + rate limiting | Done (per-source SYN rate limit, half-open cap, flood demo with measurements) |
-| 7 | Live web dashboard | Step 1 done (`fw stats --json`) |
+| 7 | Live web dashboard | Steps 1–2 done (`fw stats --json`, dashboard server); step 3 (the page) next |
 | 8 | Attack demo | — |
 | 9 | Benchmarks vs iptables/nftables | — |
 | 10 | Report, diagrams, demo video | — |
@@ -89,6 +89,15 @@ sudo tests/run.sh     # ~30 s, ~136 checks: recreates the network, sends known p
 Exit code 0 = everything passed. On failure it prints which counters moved
 instead; see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 Coverage is listed in [milestone 5.5, step 4](docs/milestones/05.5-hardening.md#step-4-automated-end-to-end-tests).
+
+## Dashboard
+
+```bash
+sudo ./fw load veth0
+sudo dashboard/server.py        # then open http://localhost:8080/ (works from the Windows browser on WSL2)
+```
+Live counters pushed once a second (Server-Sent Events); listens on
+127.0.0.1 only. API: `GET /api/stats` (latest snapshot), `GET /events` (stream).
 
 ## SYN-flood demo
 

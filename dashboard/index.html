@@ -1,0 +1,26 @@
+<!doctype html>
+<!-- Placeholder (milestone 7, step 2): shows the raw event stream.
+     Step 3 replaces this with the real dashboard. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>XDP firewall</title>
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 16px; }
+  pre  { background: #f4f4f4; padding: 12px; }
+</style>
+</head>
+<body>
+<h1>XDP firewall: raw stream</h1>
+<p id="status">connecting…</p>
+<pre id="snap"></pre>
+<script>
+  const es = new EventSource("/events");   // reconnects by itself
+  es.onopen = () => { document.getElementById("status").textContent = "connected"; };
+  es.onerror = () => { document.getElementById("status").textContent = "disconnected, retrying…"; };
+  es.onmessage = (e) => {
+    document.getElementById("snap").textContent = JSON.stringify(JSON.parse(e.data), null, 2);
+  };
+</script>
+</body>
+</html>

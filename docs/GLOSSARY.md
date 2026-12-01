@@ -73,6 +73,11 @@ egress hook points for classifiers such as BPF programs.
 if the location still holds an expected old value; the basis of lock-free
 updates. `__sync_val_compare_and_swap` in BPF (ISA v3).
 
+**Condition variable** — A lock plus a way for threads to sleep until
+another thread signals that shared data changed (`threading.Condition`:
+`wait_for(predicate)`, `notify_all()`). The dashboard's SSE threads sleep on
+one until the poller stores a new snapshot.
+
 **Conntrack (connection tracking)** — Remembering the state of each network
 connection so later packets can be judged by the connection they belong to.
 (Milestone 5.)
@@ -92,6 +97,10 @@ matches no rule: pass it (allow) or drop it (deny).
 
 **ELF section** — A named region inside a compiled object file. BPF loaders
 use section names (`xdp`, `.maps`, `license`) to find programs and maps.
+
+**EventSource** — The browser's built-in SSE client:
+`new EventSource("/events")`, with an `onmessage` callback per message;
+reconnects automatically.
 
 **Ephemeral port** — The random high port (e.g. 40000–60999) the OS picks for
 the client side of a connection. Replies to a client come back *to* its
@@ -277,6 +286,10 @@ victim.
 **`ss`** — Socket statistics tool (modern `netstat`). `ss -Hnt state syn-recv
 'sport = :9000'` lists the half-open connections of a listener.
 
+**Server-Sent Events (SSE)** — Server-to-browser push over plain HTTP: a
+`text/event-stream` response that never ends, one `data: ...` line plus a
+blank line per message. One-way; simpler than WebSockets.
+
 **Spoofing (IP address spoofing)** — Sending packets with a forged source
 address. Replies go to the forged address, so the sender can't complete a
 handshake, but can still flood.
@@ -352,6 +365,10 @@ rejected and why.
 
 **Verifier** — The kernel component that statically proves a BPF program is
 safe (bounded, memory-safe, uses only allowed helpers) before it can load.
+
+**WebSocket** — A two-way, message-based protocol that starts as HTTP and
+then "upgrades" the connection. More powerful than SSE; not needed when only
+the server sends.
 
 **XDP (eXpress Data Path)** — The earliest hook in the receive path; a BPF
 program there returns a verdict for each packet.

@@ -124,7 +124,7 @@ hp() { "${NSX[@]}" hping3 "$@" >/dev/null 2>&1; }
 # Preconditions
 # ---------------------------------------------------------------------------
 [[ $EUID -eq 0 ]] || die "run as root: sudo $0"
-for t in hping3 nc python3 timeout ip tc ss; do
+for t in hping3 nc python3 timeout ip tc ss curl; do
     command -v "$t" >/dev/null || die "missing tool: $t"
 done
 # Host-side listener ports must be free. A leftover `nc -l 9000` from manual
@@ -525,6 +525,48 @@ check "json: mono_ns increases between calls" sh -c "
     b=\$($FW stats --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"mono_ns\"])')
     [ \"\$b\" -gt \"\$a\" ]"
 check_exit "stats with unknown option rejected" 2 "$FW" stats --xml
+
+# ---------------------------------------------------------------------------
+section "20. dashboard server"
+# ---------------------------------------------------------------------------
+DPORT=18080
+if [[ -n $(ss -Hltn "sport = :$DPORT") ]]; then
+    skip "port $DPORT in use; dashboard tests skipped"
+else
+    spawn timeout 20 python3 -B dashboard/server.py --port $DPORT --interval 0.2
+    for ((i = 0; i < 25; i++)); do        # wait up to 5 s for the listener
+        [[ -n $(ss -Hltn "sport = :$DPORT") ]] && break; sleep 0.2
+    done
+    URL=http://127.0.0.1:$DPORT
+    check "listens on 127.0.0.1 only" \
+        sh -c "ss -Hltn 'sport = :$DPORT' | awk '{print \$4}' | grep -qx '127.0.0.1:$DPORT'"
+    check "/api/stats: snapshot with seq, mono_ns and all counters" sh -c "
+        curl -sf $URL/api/stats | python3 -c '
+import json, sys
+j = json.load(sys.stdin)
+assert {\"seq\", \"mono_ns\", \"stats\"} <= set(j), j
+assert \"syn_limited\" in j[\"stats\"] and \"tcp\" in j[\"stats\"]'"
+    # /events never ends by itself; read for 1.5 s (curl exits 28 on timeout).
+    curl -sN --max-time 1.5 $URL/events >"$TMP/sse" 2>/dev/null
+    check "/events: >= 3 snapshots in 1.5 s, seq and mono_ns increasing" python3 -c '
+import json, sys
+ev = [json.loads(l[6:]) for l in open(sys.argv[1]) if l.startswith("data: ")]
+assert len(ev) >= 3, f"{len(ev)} events"
+for a, b in zip(ev, ev[1:]):
+    assert b["seq"] > a["seq"] and b["mono_ns"] > a["mono_ns"], (a, b)
+' "$TMP/sse"
+    check "/ serves the page" sh -c "curl -sf $URL/ | grep -q EventSource"
+    check "unknown path is 404" sh -c "[ \$(curl -s -o /dev/null -w '%{http_code}' $URL/nope) = 404 ]"
+    "$FW" unload "$IF" >/dev/null 2>&1
+    sleep 0.5                              # > one poll interval
+    check "firewall unloaded: snapshot reports the error" sh -c "
+        curl -sf $URL/api/stats | python3 -c '
+import json, sys
+j = json.load(sys.stdin)
+assert \"stats\" not in j and j[\"error\"].startswith(\"cannot open\"), j'"
+    reload
+    kill "$LAST_PID" 2>/dev/null; wait "$LAST_PID" 2>/dev/null
+fi
 
 # ---------------------------------------------------------------------------
 printf '\n%s%d passed, %d failed, %d skipped%s  (%ds)\n' \
