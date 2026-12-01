@@ -304,10 +304,44 @@ static __always_inline int ct_track(__u8 proto, __u32 saddr, __u16 sport,
             goto unknown;           // e is not used after this point
         }
 
-        // Plain store: if two CPUs race, either timestamp is fine.
-        e->last_seen_ns = now;
         // Same side as the initiator -> original direction.
         int dir_orig = (src_is_lo == e->orig_is_lo);
+
+        // A SYN from the initiator on a half-open entry that isn't counted
+        // against the half-open cap: it was created while the cap was off
+        // (or raced). Without this check such SYNs would pass uncapped
+        // forever, e.g. a flood that started before `fw set halfopen-max`
+        // (found by the milestone 8 attack demo). Count the entry now, or
+        // refuse the SYN if the source is full. Before the last-seen update,
+        // so a refused SYN doesn't keep the entry alive.
+        if (ingress && dir_orig && (flags & CT_TCP_SYN) && !(flags & CT_TCP_ACK) &&
+            ct_is_halfopen(st) && !(st & CT_HO_COUNTED)) {
+            int r = ho_reserve(initiator, now);
+            if (r == HO_FULL)
+                return CT_HALFOPEN_FULL;
+            if (r == HO_RESERVED) {
+                // Set the bit with a CAS (TC egress may be changing the
+                // state). If the entry left half-open or another CPU
+                // counted it first, the slot isn't needed: give it back.
+                int counted = 0;
+                #pragma unroll
+                for (int i = 0; i < 3; i++) {
+                    __u32 old = *(volatile __u32 *)&e->state;
+                    if (!ct_is_halfopen(old) || (old & CT_HO_COUNTED))
+                        break;
+                    if (__sync_val_compare_and_swap(&e->state, old,
+                                                    old | CT_HO_COUNTED) == old) {
+                        counted = 1;
+                        break;
+                    }
+                }
+                if (!counted)
+                    ho_release(initiator);
+            }
+        }
+
+        // Plain store: if two CPUs race, either timestamp is fine.
+        e->last_seen_ns = now;
         if (dir_orig)
             __sync_fetch_and_add(&e->pkts_orig, 1);
         else

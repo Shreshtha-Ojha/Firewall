@@ -4,6 +4,9 @@
 - **Step 1: per-source SYN rate limit (GCRA, lock-free)**: done, tested
   2026-11-29 (`tests/run.sh` section 17; full suite 113/113).
 - **Step 2: per-source cap on half-open connections**: done, tested
+  (bug found later, fixed 2026-12-01 in milestone 8: the cap didn't cover
+  entries created while it was off; see
+  [milestone 8, step 2](08-attack-demo.md#step-2-first-run-and-the-bug-it-found)),
   2026-11-29 (`tests/run.sh` section 18; first run 132/133 because of a
   wrong test assumption, fixed; rerun 133/133).
 - **Step 3: flood demo and measurements (`hping3 --flood`)**: done

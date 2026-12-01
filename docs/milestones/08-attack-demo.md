@@ -1,9 +1,11 @@
 # Milestone 8: attack demo
 
 **Status:** in progress.
-- **Step 1: scripted, captioned demo (`demo/attack_demo.sh`)**: written
-  2026-12-01; not yet run as root.
-- Step 2: run it, record what each phase really shows, fix what's off.
+- **Step 1: scripted, captioned demo (`demo/attack_demo.sh`)**: done
+  2026-12-01 (first run below).
+- **Step 2: first run, and a firewall bug it exposed**: the half-open cap
+  didn't cover entries created while it was off. Fix + regression test
+  (`tests/run.sh` section 23) written 2026-12-01; not yet run as root.
 - Step 3: a recording-ready setup (terminal + dashboard side by side) and a
   short script of what to say, for the demo video (milestone 10).
 
@@ -174,3 +176,100 @@ shows the previous settings.
 
 7. **How is the demo safe to interrupt?** A single EXIT trap restores the
    sysctls, ARP entries and firewall state, whichever phase it stopped in.
+
+---
+
+## Step 2: first run, and the bug it found
+
+### What the first run showed (2026-12-01)
+
+| Phase | Predicted | Observed |
+|---|---|---|
+| 1 baseline | OK | OK 5/5, median 0.3–0.6 ms ✓ |
+| 2 unprotected | FAILING | FAILING from the 2nd second ✓. Dashboard: drops 0, TCP 240K/s, new connections 226K/s |
+| 3 protected | OK | **OK for ~4 s, then FAILING until the end ✗** |
+| 4 many-sources | FAILING | FAILING ✓. TCP 1.6M/s (8 floods), all dropped by the SYN rate limit, ~700–800/s by the half-open cap |
+| 5 syncookies | OK | one timeout, then OK 5/5 ✓ |
+
+### Diagnosis of phase 3
+
+The dashboard during phase 3 had two numbers that don't fit together:
+
+- **Half-open cap: 0 drops/s**, although the cap was on and 10.0.0.100 was
+  flooding.
+- **New connections: 2–7/s**, although the SYN rate limit lets 100 SYN/s
+  per source through.
+
+So ~100 SYNs/s passed the rate limit and reached the server, yet created no
+conntrack entry and never met the cap. The path that does that is the
+**existing-entry path** of `ct_track()`:
+
+1. In phase 2 (cap off) the flood created entries as fast as it could:
+   the conntrack table (65,536 entries, LRU) filled with half-open entries
+   from 10.0.0.100, one per source port, and with the cap off **none was
+   counted** (no `CT_HO_COUNTED` bit).
+2. hping3 cycles through source ports, so in phase 3 nearly every SYN the
+   rate limit allowed had the 4-tuple of one of those entries. For the
+   firewall that's a *retransmitted SYN of a known connection*: update the
+   entry, pass. The cap is only checked when an entry is **created**.
+3. The restarted listener had no record of those connections, so each SYN
+   became a new half-open connection in the kernel: ~100/s. After a few
+   seconds the queue passed the kernel's 384 threshold (cookies off), and
+   the user was locked out.
+
+**The bug:** the half-open cap covered only SYNs that create an entry.
+Half-open entries created while the cap was off (or set higher) were never
+counted, and SYNs on them bypassed the cap. Invisible when the cap is on
+from the start, but switching protection on *during* an attack is exactly
+when it matters.
+
+(This probably also explains the milestone 7 observation that the cap
+dropped only ~32 SYNs/s during `traffic.sh` floods instead of ~100/s.
+Unconfirmed.)
+
+### The fix
+
+In `ct_track()`, existing-entry path, before the entry is refreshed:
+
+```c
+if (ingress && dir_orig && (flags & CT_TCP_SYN) && !(flags & CT_TCP_ACK) &&
+    ct_is_halfopen(st) && !(st & CT_HO_COUNTED)) {
+    int r = ho_reserve(initiator, now);
+    if (r == HO_FULL)
+        return CT_HALFOPEN_FULL;          // caller: halfopen_limited, drop
+    if (r == HO_RESERVED) {
+        // CAS the CT_HO_COUNTED bit in; if the entry left half-open or
+        // another CPU counted it first, release the slot again.
+    }
+}
+```
+
+- **Only an initiator's SYN on an uncounted half-open entry** triggers it.
+  A retransmitted SYN of a counted connection passes as before; ACKs, RSTs
+  and the host's own (egress) packets are untouched.
+- **Before `last_seen_ns` is updated**, so a refused SYN doesn't keep the
+  entry alive; it expires after 30 s like any abandoned handshake.
+- **Exactly-once accounting is preserved.** The bit is set with a
+  compare-and-swap, because TC egress may be changing the state at the same
+  moment. If the CAS finds the entry no longer half-open, or already
+  counted (another CPU won), the reserved slot is given back with
+  `ho_release()`. From then on the existing rules apply: the CAS that moves
+  the entry out of half-open releases the slot, or the expiry delete does.
+
+### Regression test (`tests/run.sh` section 23)
+
+Written *before* the fix, reproducing the bug deterministically:
+
+1. `fw set halfopen-max off`; 5 SYNs from spoofed 10.0.0.7, source ports
+   52000–52004 → 5 uncounted half-open entries (`ct_new +5`).
+2. `fw set halfopen-max 2`; the **same** 5 SYNs → `ct_new +0`,
+   `halfopen_limited +3`, and `fw ct --json` shows 10.0.0.7 with 5 half-open,
+   **2 counted**. (Without the fix: `halfopen_limited +0`, 0 counted.)
+3. The same 5 again → `halfopen_limited +3` (the 2 counted pass as
+   retransmits; the 3 uncounted are still refused).
+
+### Problems hit
+
+- The demo's phase 3 failure (above). Lesson: a demo that switches a
+  defence on *at runtime* tests a different path from a test suite that
+  configures it *before* traffic. Section 23 now covers that path.

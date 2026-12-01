@@ -118,7 +118,7 @@ reload() {   # reload [--debug] : fresh maps, default settings
 # conntrack entry instead of creating a new one (ct_new would be off).
 # Bases in use: 30000 (s5), 31000 (s8), 32000/32100 (s9), 33000 (s15),
 # 40000 -k (s6, s13: same tuple on purpose), 41000-44000 (s17), 46000-50000 (s18),
-# 51000 (s22).
+# 51000 (s22), 52000 (s23: same tuples on purpose).
 hp() { "${NSX[@]}" hping3 "$@" >/dev/null 2>&1; }
 
 # ---------------------------------------------------------------------------
@@ -633,6 +633,34 @@ assert j[\"top_sources\"] == [{\"addr\": \"10.0.0.4\", \"conns\": 5, \"halfopen\
 check "text and JSON agree on the count" sh -c "[ \$($FW ct | tail -1 | cut -d' ' -f1) -eq 5 ]"
 check_exit "ct with unknown option rejected" 2 "$FW" ct --xml
 reload
+
+# ---------------------------------------------------------------------------
+section "23. half-open cap also covers entries created while it was off"
+# ---------------------------------------------------------------------------
+# Found by the attack demo (milestone 8): entries created with the cap off
+# carry no CT_HO_COUNTED bit; a later SYN on the same 4-tuple matched the
+# existing entry and passed without any cap check.
+reload
+check "set halfopen-max off" "$FW" set halfopen-max off
+begin
+hp -S -c 5 -i u1000 -a 10.0.0.7 -s 52000 -p 9002 10.0.0.1   # ports 52000-52004
+finish
+expect ct_new = 5                          # 5 half-open, none counted
+check "set halfopen-max 2" "$FW" set halfopen-max 2
+begin
+hp -S -c 5 -i u1000 -a 10.0.0.7 -s 52000 -p 9002 10.0.0.1   # the SAME 5 tuples
+finish
+expect ct_new = 0                          # existing entries, nothing new
+expect halfopen_limited = 3                # 2 slots taken, 3 refused
+check "fw ct --json: 10.0.0.7 has 5 half-open, 2 counted" sh -c "$FW ct --json | python3 -c '
+import json, sys
+s = json.load(sys.stdin)[\"top_sources\"]
+assert s == [{\"addr\": \"10.0.0.7\", \"conns\": 5, \"halfopen\": 5, \"counted\": 2}], s'"
+begin                                      # again: counted ones pass (retransmits),
+hp -S -c 5 -i u1000 -a 10.0.0.7 -s 52000 -p 9002 10.0.0.1   # uncounted ones still refused
+finish
+expect halfopen_limited = 3
+check "set halfopen-max default" "$FW" set halfopen-max default
 
 # ---------------------------------------------------------------------------
 printf '\n%s%d passed, %d failed, %d skipped%s  (%ds)\n' \
