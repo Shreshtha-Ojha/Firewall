@@ -70,3 +70,6 @@
 | 2026-12-01 | Page shows exact drops/s (hero) and a drops-by-reason chart; no total packet rate | Every drop path bumps exactly one drop counter; protocol counters miss source-rule and malformed drops, so their sum would be a wrong total |
 | 2026-12-01 | Rates computed in the page from fw's `mono_ns`; a counter decrease = reset → gap in the lines | Reloads recreate maps at zero; gaps avoid fake slopes and negative rates |
 | 2026-12-01 | Chart colours: fixed slot order validated for colour-vision deficiency; legend with values + table so colour never carries meaning alone | Accessibility; four light-mode colours are under 3:1 contrast |
+| 2026-12-01 | `fw list --json` built from the same `list_*` functions as the text output, writing to a `FILE *` (stdout or `open_memstream`) | Text and JSON can't drift; JSON printed only when complete |
+| 2026-12-01 | JSON settings carry the effective value + `default` flag + human `text`, not the stored 0/0xFFFFFFFF encoding | Consumers don't need to know the internal "0 = default" convention |
+| 2026-12-01 | Dashboard stays read-only (no buttons to change settings) | A root process executing HTTP-supplied commands needs auth/CSRF/validation; out of scope |

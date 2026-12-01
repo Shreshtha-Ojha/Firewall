@@ -545,7 +545,8 @@ else
 import json, sys
 j = json.load(sys.stdin)
 assert {\"seq\", \"mono_ns\", \"stats\"} <= set(j), j
-assert \"syn_limited\" in j[\"stats\"] and \"tcp\" in j[\"stats\"]'"
+assert \"syn_limited\" in j[\"stats\"] and \"tcp\" in j[\"stats\"]
+assert {s[\"name\"] for s in j[\"config\"][\"settings\"]} >= {\"ipv6\", \"syn-rate\"}, j'"
     # /events never ends by itself; read for 1.5 s (curl exits 28 on timeout).
     curl -sN --max-time 1.5 $URL/events >"$TMP/sse" 2>/dev/null
     check "/events: >= 3 snapshots in 1.5 s, seq and mono_ns increasing" python3 -c '
@@ -574,6 +575,40 @@ assert \"stats\" not in j and j[\"error\"].startswith(\"cannot open\"), j'"
     reload
     kill "$LAST_PID" 2>/dev/null; wait "$LAST_PID" 2>/dev/null
 fi
+
+# ---------------------------------------------------------------------------
+section "21. fw list --json"
+# ---------------------------------------------------------------------------
+reload                                     # no rules, default settings
+check "defaults: all settings default, no rules" sh -c "$FW list --json | python3 -c '
+import json, sys
+j = json.load(sys.stdin)
+assert set(j) == {\"settings\", \"src_rules\", \"port_rules\"}, sorted(j)
+assert [s[\"name\"] for s in j[\"settings\"]] == [\"ipv6\", \"pickup\", \"syn-rate\", \"syn-burst\", \"halfopen-max\"]
+assert all(s[\"default\"] for s in j[\"settings\"]), j[\"settings\"]
+v = {s[\"name\"]: s[\"value\"] for s in j[\"settings\"]}
+assert v == {\"ipv6\": \"drop\", \"pickup\": \"strict\", \"syn-rate\": 100, \"syn-burst\": 200, \"halfopen-max\": 256}, v
+assert j[\"src_rules\"] == [] and j[\"port_rules\"] == []'"
+"$FW" add src 10.9.0.0/16 drop >/dev/null
+"$FW" add src 10.9.1.2 pass >/dev/null
+"$FW" add port udp 5353 drop >/dev/null
+"$FW" set syn-rate 50 >/dev/null
+"$FW" set halfopen-max off >/dev/null
+"$FW" set ipv6 pass >/dev/null
+check "rules and changed settings reported exactly" sh -c "$FW list --json | python3 -c '
+import json, sys
+j = json.load(sys.stdin)
+s = {x[\"name\"]: x for x in j[\"settings\"]}
+assert s[\"syn-rate\"][\"value\"] == 50 and not s[\"syn-rate\"][\"default\"], s
+assert s[\"halfopen-max\"][\"value\"] == \"off\" and s[\"halfopen-max\"][\"text\"].startswith(\"off\"), s
+assert s[\"ipv6\"][\"value\"] == \"pass\", s
+assert s[\"syn-burst\"][\"default\"] and s[\"syn-burst\"][\"value\"] == 200, s
+src = sorted((r[\"prefix\"], r[\"action\"]) for r in j[\"src_rules\"])
+assert src == [(\"10.9.0.0/16\", \"drop\"), (\"10.9.1.2/32\", \"pass\")], src
+assert j[\"port_rules\"] == [{\"proto\": \"udp\", \"port\": 5353, \"action\": \"drop\"}], j[\"port_rules\"]'"
+check "text output unchanged in shape" sh -c "$FW list | grep -qx '  10.9.0.0/16 -> drop' && $FW list | grep -Eq '^  syn-rate +50 SYN/s per source\$'"
+check_exit "list with unknown option rejected" 2 "$FW" list --xml
+reload                                     # back to defaults for anything after
 
 # ---------------------------------------------------------------------------
 printf '\n%s%d passed, %d failed, %d skipped%s  (%ds)\n' \

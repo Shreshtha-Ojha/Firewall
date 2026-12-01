@@ -534,62 +534,81 @@ static int cmd_del(int argc, char **argv)
     return 2;
 }
 
-static int list_src_rules(void)
+// The list_* helpers write to `out`: stdout for text, a memory buffer for
+// JSON (see cmd_list). In JSON mode each writes one "key": value member.
+static int list_src_rules(FILE *out, int json)
 {
     int fd = open_pinned("src_rules");
     if (fd < 0)
         return 1;
 
-    printf("source rules (longest prefix wins):\n");
+    fprintf(out, json ? "\"src_rules\": [" : "source rules (longest prefix wins):\n");
     struct lpm_v4_key cur, next;
     void *prev = NULL;                     // NULL = "give me the first key"
-    int n = 0;
+    int n = 0, rc = 0;
     while (!bpf_map_get_next_key(fd, prev, &next)) {
         __u32 act;
         if (!bpf_map_lookup_elem(fd, &next, &act)) {
             char ip[INET_ADDRSTRLEN];
             struct in_addr a = { .s_addr = next.addr };
             inet_ntop(AF_INET, &a, ip, sizeof(ip));
-            printf("  %s/%u -> %s\n", ip, next.prefixlen, action_name(act));
+            if (json)
+                fprintf(out, "%s{\"prefix\": \"%s/%u\", \"action\": \"%s\"}",
+                        n ? ", " : "", ip, next.prefixlen, action_name(act));
+            else
+                fprintf(out, "  %s/%u -> %s\n", ip, next.prefixlen, action_name(act));
             n++;
         }
         cur = next;
         prev = &cur;
     }
-    if (errno != ENOENT)                   // ENOENT = normal end of iteration
+    if (errno != ENOENT) {                 // ENOENT = normal end of iteration
         fprintf(stderr, "iteration failed: %s\n", strerror(errno));
-    if (!n)
-        printf("  (none)\n");
+        rc = 1;
+    }
+    if (json)
+        fprintf(out, "]");
+    else if (!n)
+        fprintf(out, "  (none)\n");
     close(fd);
-    return 0;
+    return rc;
 }
 
-static int list_port_rules(void)
+static int list_port_rules(FILE *out, int json)
 {
     int fd = open_pinned("port_rules");
     if (fd < 0)
         return 1;
 
-    printf("port rules (protocol, destination port):\n");
+    fprintf(out, json ? "\"port_rules\": [" : "port rules (protocol, destination port):\n");
     struct port_key cur, next;
     void *prev = NULL;
-    int n = 0;
+    int n = 0, rc = 0;
     while (!bpf_map_get_next_key(fd, prev, &next)) {
         __u32 act;
         if (!bpf_map_lookup_elem(fd, &next, &act)) {
-            printf("  %s %u -> %s\n", proto_name(next.proto),
-                   ntohs(next.dport), action_name(act));
+            if (json)
+                fprintf(out, "%s{\"proto\": \"%s\", \"port\": %u, \"action\": \"%s\"}",
+                        n ? ", " : "", proto_name(next.proto), ntohs(next.dport),
+                        action_name(act));
+            else
+                fprintf(out, "  %s %u -> %s\n", proto_name(next.proto),
+                        ntohs(next.dport), action_name(act));
             n++;
         }
         cur = next;
         prev = &cur;
     }
-    if (errno != ENOENT)
+    if (errno != ENOENT) {
         fprintf(stderr, "iteration failed: %s\n", strerror(errno));
-    if (!n)
-        printf("  (none)\n");
+        rc = 1;
+    }
+    if (json)
+        fprintf(out, "]");
+    else if (!n)
+        fprintf(out, "  (none)\n");
     close(fd);
-    return 0;
+    return rc;
 }
 
 // ---------------------------------------------------------------------------
@@ -704,12 +723,15 @@ static int cmd_set(int argc, char **argv)
     return 2;
 }
 
-static int list_settings(void)
+// JSON per setting: {"name": "syn-rate", "value": 100 | "off" | "drop",
+// "default": true|false, "text": "100 SYN/s per source (default)"}.
+// value = the effective value (built-in default resolved); text = as fw list.
+static int list_settings(FILE *out, int json)
 {
     int fd = open_pinned("config");
     if (fd < 0)
         return 1;
-    printf("settings:\n");
+    fprintf(out, json ? "\"settings\": [" : "settings:\n");
     int rc = 0;
     for (size_t i = 0; i < N_SETTINGS; i++) {
         const struct setting *st = &settings[i];
@@ -721,17 +743,56 @@ static int list_settings(void)
         }
         char txt[64];
         fmt_setting(st, val, txt, sizeof(txt));
-        printf("  %-12s %s\n", st->name, txt);
+        if (!json) {
+            fprintf(out, "  %-12s %s\n", st->name, txt);
+            continue;
+        }
+        fprintf(out, "%s{\"name\": \"%s\", \"value\": ", i ? ", " : "", st->name);
+        if (!st->numeric)
+            fprintf(out, "\"%s\"", val <= 1 ? st->words[val] : "?");
+        else if (val == CFG_OFF)
+            fprintf(out, "\"off\"");
+        else
+            fprintf(out, "%u", val ? val : st->def);
+        // Strings here are fixed C literals and numbers: no JSON escaping needed.
+        fprintf(out, ", \"default\": %s, \"text\": \"%s\"}", val == 0 ? "true" : "false", txt);
     }
+    if (json)
+        fprintf(out, "]");
     close(fd);
     return rc;
 }
 
-static int cmd_list(void)
+// fw list [--json]
+// JSON: {"settings": [...], "src_rules": [...], "port_rules": [...]} on one
+// line. It is built in memory and printed only if every map read worked, so
+// a reader never gets half an object (same rule as fw stats --json).
+static int cmd_list(int json)
 {
-    int rc = list_src_rules();
-    rc |= list_port_rules();
-    rc |= list_settings();
+    if (!json) {
+        int rc = list_src_rules(stdout, 0);
+        rc |= list_port_rules(stdout, 0);
+        rc |= list_settings(stdout, 0);
+        return rc;
+    }
+    char *buf = NULL;
+    size_t len = 0;
+    FILE *m = open_memstream(&buf, &len);
+    if (!m) {
+        fprintf(stderr, "open_memstream: %s\n", strerror(errno));
+        return 1;
+    }
+    fprintf(m, "{");
+    int rc = list_settings(m, 1);
+    fprintf(m, ", ");
+    rc |= list_src_rules(m, 1);
+    fprintf(m, ", ");
+    rc |= list_port_rules(m, 1);
+    fprintf(m, "}\n");
+    fclose(m);                    // finalises buf and len
+    if (!rc)
+        fwrite(buf, 1, len, stdout);
+    free(buf);
     return rc;
 }
 
@@ -827,7 +888,7 @@ static void usage(const char *prog)
             "  %s set syn-rate <N|default|off>\n"
             "  %s set syn-burst <N|default>\n"
             "  %s set halfopen-max <N|default|off>\n"
-            "  %s list\n"
+            "  %s list [--json]\n"
             "  %s conntrack | ct\n",
             prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
@@ -851,7 +912,9 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "set"))
         return cmd_set(argc - 2, argv + 2);
     if (argc == 2 && !strcmp(argv[1], "list"))
-        return cmd_list();
+        return cmd_list(0);
+    if (argc == 3 && !strcmp(argv[1], "list") && !strcmp(argv[2], "--json"))
+        return cmd_list(1);
     if (argc == 2 && (!strcmp(argv[1], "conntrack") || !strcmp(argv[1], "ct")))
         return cmd_conntrack();
     usage(argv[0]);

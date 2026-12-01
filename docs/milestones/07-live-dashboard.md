@@ -13,8 +13,11 @@
   and the real firewall (hping3 flood: ~350K SYN/s shown as dropped by the
   SYN rate limit; reloads shown as gaps; unload shown as "Firewall not
   loaded"). Done (`tests/run.sh` section 20; full suite 143/143).
-- Step 4: more data: settings and a conntrack summary (connections by state,
-  top sources) as JSON. Planned.
+- **Step 4a: settings and rules (`fw list --json`) on the page**: written
+  2026-12-01; section 21 checked against a stub `fw`; `tests/run.sh` not yet
+  run.
+- Step 4b: connection-tracking summary (`fw ct --json`: connections by state,
+  top sources). Planned.
 
 The plan for steps 2–4 may change as we build.
 
@@ -693,3 +696,140 @@ Hover a chart, or Tab to it and use ← / →, to read exact values.
 10. **What would you need for a 24-hour history?** Server-side storage of
     snapshots (a ring buffer or time-series DB) and downsampling; the page
     only keeps 60 s in memory.
+
+---
+
+## Step 4a: settings and rules on the page
+
+### Goal
+
+Counters say *what happened*; they don't say *under which configuration*.
+"380K SYNs/s dropped by the rate limit" means something different at
+`syn-rate 100` than at `syn-rate 10`. This step puts the firewall's current
+settings and rules next to the charts.
+
+### Concepts
+
+**Same pattern as step 1.** `fw list` gets a `--json` mode, the server runs
+it on every poll and adds the result to the snapshot, the page renders it.
+No new mechanism, which is the point of having built the pipeline once.
+
+**`open_memstream()`.** A C library function that returns a `FILE *`
+whose output goes into a growing memory buffer instead of a file. The
+`list_*` helpers write with `fprintf(out, ...)`: given `stdout` they print
+the familiar text, given a memstream they build JSON in memory. `fw list
+--json` prints the buffer only if every map read succeeded, so (as with
+`fw stats --json`) a failure never produces half a JSON object.
+
+**Effective value vs stored value.** The `config` map stores `0` for
+"built-in default" and `0xFFFFFFFF` for "off" (milestone 6). A program
+reading the JSON shouldn't need to know that encoding, so JSON gives the
+*effective* value (`100`, not `0`), a separate `"default": true`, and
+`"off"` as a string.
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `fw.c` | `list_src_rules/list_port_rules/list_settings(FILE *out, int json)`; `cmd_list(int json)` builds JSON in a memstream; `main` accepts `list --json`; usage. Rule-list iteration errors now also set the exit code (before: message only) |
+| `dashboard/server.py` | `run_fw()` helper; each poll also runs `fw list --json` → `"config"` (or `"config_error"`) |
+| `dashboard/index.html` | "Settings and rules" card; re-rendered only when the config changes |
+| `tests/run.sh` | Section 20: snapshot has `config`; new section 21 |
+
+### Code walkthrough
+
+JSON shape (one line, shown wrapped):
+
+```json
+{"settings": [{"name": "ipv6", "value": "drop", "default": true, "text": "drop"},
+              {"name": "syn-rate", "value": 50, "default": false, "text": "50 SYN/s per source"},
+              {"name": "halfopen-max", "value": "off", "default": false, "text": "off (no limit)"}, ...],
+ "src_rules": [{"prefix": "10.9.0.0/16", "action": "drop"}],
+ "port_rules": [{"proto": "udp", "port": 5353, "action": "drop"}]}
+```
+
+`settings` is an array, not an object, to keep `fw`'s order. `text` is the
+same human text as `fw list`, so the page and the CLI always agree.
+
+```c
+FILE *m = open_memstream(&buf, &len);
+fprintf(m, "{");
+int rc = list_settings(m, 1);
+...
+fclose(m);                    // finalises buf and len
+if (!rc)
+    fwrite(buf, 1, len, stdout);
+free(buf);
+```
+
+`buf` and `len` are only valid after `fclose()` (or `fflush()`); the
+buffer belongs to us and must be `free()`d.
+
+**Server: one helper for every `fw ... --json` call.**
+
+```python
+def run_fw(*args):            # -> (parsed JSON, None) or (None, error text)
+```
+
+If `fw stats` fails, the snapshot is an error snapshot as before (and `fw
+list` isn't tried: same cause). If only `fw list` fails, the counters are
+still delivered, with `"config_error"`.
+
+**Page: skip identical redraws.** The config rarely changes, but arrives
+every second. `renderConfig()` compares the JSON text with what it last
+drew and does nothing when equal, so the card doesn't flicker and text
+selection in it survives.
+
+### Design decisions
+
+- **One memstream instead of two code paths.** The text and JSON outputs
+  come from the same loop over the same maps, so they can't drift apart.
+- **Effective values in JSON**, encoding details hidden (see Concepts).
+- **Poll `fw list` every second** like the stats, instead of a slower
+  timer: one more ~1 ms process start, and a `fw set` shows up on the page
+  within a second.
+- **Read-only page.** Changing settings from the browser would mean a root
+  process accepting commands over HTTP (authentication, CSRF protection,
+  input validation). Out of scope; the page tells you the CLI command.
+
+### Problems hit
+
+- Testing the nested `python3 -c` inside `sh -c` in `tests/run.sh` (three
+  levels of quoting) before it ever runs as root: the section was extracted
+  and run against a stub `fw` that prints the expected JSON, which caught
+  nothing this time but makes a quoting mistake cheap to find.
+
+### How to test it
+
+```bash
+make
+sudo ./fw load veth0
+sudo ./fw list --json | python3 -m json.tool
+sudo ./fw add src 10.9.0.0/16 drop && sudo ./fw set syn-rate 50
+sudo dashboard/server.py           # page: card "Settings and rules" shows both within ~1 s
+sudo tests/run.sh                  # sections 20 and 21
+```
+
+### Viva / interview questions
+
+1. **Why put settings on a monitoring page at all?** Counters only mean
+   something relative to the configuration that produced them.
+
+2. **What does `open_memstream` give you here?** One set of functions that
+   can print either to the terminal or into a buffer, so JSON can be held
+   back until it's known to be complete.
+
+3. **Why does JSON show `100` when the map stores `0`?** The `0 = default`
+   encoding is an internal detail for safe defaults; consumers get the
+   effective value plus a `default` flag.
+
+4. **Why is `settings` an array rather than an object?** To keep `fw`'s
+   order and allow per-setting fields (`default`, `text`) without special
+   cases.
+
+5. **Why doesn't the page offer buttons to change settings?** It would turn
+   a read-only root process into one that executes commands from HTTP
+   requests: authentication, CSRF and validation would all be needed.
+
+6. **Why skip re-rendering an unchanged config?** Avoids DOM churn every
+   second, keeps text selectable, no flicker.

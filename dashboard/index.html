@@ -76,6 +76,12 @@
   th { color: var(--text-2); font-weight: 500; }
   td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
   td code { font-size: 13px; }
+  .cfg { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 8px 32px; margin-top: 8px; }
+  .cfg h3 { font-size: 13px; font-weight: 500; color: var(--text-2); margin: 8px 0 4px; }
+  .cfg table { margin-top: 0; }
+  .cfg td:first-child { white-space: nowrap; }
+  .cfg ul { margin: 0; padding: 0; list-style: none; }
+  .cfg li { padding: 6px 0; border-bottom: 1px solid var(--grid); }
   footer { color: var(--text-2); font-size: 13px; margin-top: 16px; }
 </style>
 </head>
@@ -126,6 +132,14 @@
     <div class="chart" id="c-traffic"></div>
     <p class="sub" style="font-size:13px;margin-top:6px">Packets dropped by a source rule or as malformed
       are counted only under drops, so this chart is not the total packet rate.</p>
+  </section>
+
+  <section class="card" aria-labelledby="h-config">
+    <div class="card-head">
+      <h2 id="h-config">Settings and rules</h2>
+      <span class="sub">change with <code>sudo ./fw set …</code> / <code>fw add …</code></span>
+    </div>
+    <div class="cfg" id="config"><p class="empty">No data</p></div>
   </section>
 
   <section class="card" aria-labelledby="h-table">
@@ -231,6 +245,7 @@ function onSnapshot(snap) {
     prev = null;
     lastRates = null;
     renderAll(null);
+    renderConfig(null);
     return;
   }
   setStatus("good", "Live");
@@ -254,9 +269,64 @@ function onSnapshot(snap) {
   history = history.filter(p => p.t >= t - WINDOW_NS);
   document.getElementById("note").textContent = resetNote;
   renderAll(stats);
+  renderConfig(snap);
 }
 
+// fw's setting names -> what they are, for people.
+const SETTING_LABELS = {
+  "ipv6": "IPv6 policy",
+  "pickup": "Connection pickup",
+  "syn-rate": "SYN rate limit",
+  "syn-burst": "SYN burst",
+  "halfopen-max": "Half-open cap",
+};
+
 // ---------- rendering ----------
+let configShown = null;   // JSON text currently rendered (skip identical redraws)
+function renderConfig(snap) {
+  const key = snap ? JSON.stringify(snap.config || snap.config_error || null) : null;
+  if (key === configShown) return;
+  configShown = key;
+  const box = document.getElementById("config");
+  if (!snap || (!snap.config && !snap.config_error)) {
+    box.replaceChildren(el("p", { class: "empty" }, "No data"));
+    return;
+  }
+  if (snap.config_error) {
+    box.replaceChildren(el("p", { class: "empty" }, "fw list: " + snap.config_error));
+    return;
+  }
+  const cfg = snap.config;
+
+  const settings = el("div");
+  const tb = el("tbody");
+  for (const st of cfg.settings) {
+    const tr = el("tr");
+    const name = el("td");
+    name.append(document.createTextNode(SETTING_LABELS[st.name] || st.name), " ");
+    const code = el("code", {}, st.name); code.style.color = "var(--text-2)";
+    name.append(code);
+    tr.append(name, el("td", {}, st.text));
+    tb.append(tr);
+  }
+  const t = el("table"); t.append(tb);
+  settings.append(el("h3", {}, "Settings"), t);
+
+  function ruleList(title, rules, fmtRule) {
+    const d = el("div");
+    const ul = el("ul");
+    if (!rules.length) ul.append(el("li", { class: "empty" }, "none"));
+    for (const rule of rules) ul.append(el("li", {}, fmtRule(rule)));
+    d.append(el("h3", {}, title), ul);
+    return d;
+  }
+  const rules = el("div");
+  rules.append(
+    ruleList("Source rules (longest prefix wins)", cfg.src_rules, r => `${r.prefix} → ${r.action}`),
+    ruleList("Port rules (protocol, destination port)", cfg.port_rules, r => `${r.proto} ${r.port} → ${r.action}`));
+  box.replaceChildren(settings, rules);
+}
+
 function renderTiles(stats) {
   const r = lastRates;
   const drops = r ? sum(r, DROP_KEYS) : null;
@@ -450,6 +520,7 @@ es.onerror = () => {
   prev = null;
   lastRates = null;
   renderAll(null);       // show "–", not the last values: we no longer know them
+  renderConfig(null);
 };
 </script>
 </body>

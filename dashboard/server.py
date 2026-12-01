@@ -7,9 +7,11 @@ Polls `fw stats --json` once per interval and serves the latest snapshot:
   GET /api/stats    latest snapshot, one JSON object
   GET /events       Server-Sent Events: one "data: <snapshot>" per poll
 
-A snapshot is fw's JSON plus a sequence number:
-  {"seq": 17, "mono_ns": N, "stats": {...}}
-or, when fw fails (e.g. firewall not loaded):
+A snapshot is `fw stats --json` plus `fw list --json` and a sequence number:
+  {"seq": 17, "mono_ns": N, "stats": {...},
+   "config": {"settings": [...], "src_rules": [...], "port_rules": [...]}}
+If only `fw list` fails, "config" is replaced by "config_error". When
+`fw stats` fails (e.g. firewall not loaded):
   {"seq": 17, "mono_ns": N, "error": "first line of fw's stderr"}
 
 Runs as root (fw needs it), so it listens on 127.0.0.1 only, accepts no
@@ -46,17 +48,29 @@ class Poller:
         self.seq = 0
         self.snapshot = None   # JSON text of the latest snapshot
 
-    def poll_once(self):
+    @staticmethod
+    def run_fw(*args):
+        """Run `fw ARGS --json`. Returns (parsed JSON, None) or (None, error text)."""
         try:
-            r = subprocess.run([FW, "stats", "--json"], capture_output=True,
+            r = subprocess.run([FW, *args, "--json"], capture_output=True,
                                text=True, timeout=5)
             if r.returncode == 0:
-                snap = json.loads(r.stdout)
-            else:
-                lines = r.stderr.strip().splitlines()
-                snap = {"error": lines[0] if lines else f"fw exited {r.returncode}"}
+                return json.loads(r.stdout), None
+            lines = r.stderr.strip().splitlines()
+            return None, lines[0] if lines else f"fw exited {r.returncode}"
         except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
-            snap = {"error": f"{type(e).__name__}: {e}"}
+            return None, f"{type(e).__name__}: {e}"
+
+    def poll_once(self):
+        snap, err = self.run_fw("stats")
+        if err:
+            snap = {"error": err}
+        else:
+            config, err = self.run_fw("list")
+            if err:
+                snap["config_error"] = err
+            else:
+                snap["config"] = config
         # Same clock as fw's mono_ns (CLOCK_MONOTONIC), for error snapshots.
         snap.setdefault("mono_ns", time.monotonic_ns())
         with self.cond:

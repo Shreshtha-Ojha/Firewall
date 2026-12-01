@@ -16,7 +16,7 @@ iptables and nftables.
 | 5 | Connection tracking | Done (both directions, TCP state machine, enforcement, per-state timeouts) |
 | 5.5 | Hardening: debug flag, IPv6 policy, loose pickup, automated tests | Done |
 | 6 | SYN-flood mitigation + rate limiting | Done (per-source SYN rate limit, half-open cap, flood demo with measurements) |
-| 7 | Live web dashboard | Steps 1–2 done (`fw stats --json`, dashboard server); step 3 done (the page) |
+| 7 | Live web dashboard | Steps 1–3 done (`fw stats --json`, server, page); step 4a (settings and rules on the page) written; 4b (conntrack summary) next |
 | 8 | Attack demo | — |
 | 9 | Benchmarks vs iptables/nftables | — |
 | 10 | Report, diagrams, demo video | — |
@@ -75,6 +75,7 @@ sudo ./fw set syn-rate 100             # new-connection SYNs per second per sour
 sudo ./fw set syn-burst 200            # SYNs a source may send back-to-back (default 200)
 sudo ./fw set halfopen-max 256         # unfinished handshakes a source may hold (default 256; off = no cap)
 sudo ./fw list
+sudo ./fw list --json   # settings (effective values) + rules as one JSON line
 sudo ./fw stats --json   # same counters as one JSON line + CLOCK_MONOTONIC timestamp (for programs)
 sudo ./fw stats   # non_ipv4 tcp udp icmp other_l4 malformed dropped fragment ct_new ct_invalid ct_expired ipv6_dropped ct_adopted syn_limited halfopen_limited
 sudo ./fw ct      # tracked TCP connections: state, packets, age, idle, ttl
@@ -97,8 +98,8 @@ sudo ./fw load veth0
 sudo dashboard/server.py        # then open http://localhost:8080/ (works from the Windows browser on WSL2)
 ```
 Shows firewall status, drops per second (and the main reason), drops by
-reason and traffic by protocol over the last 60 s, and every counter in a
-table; light and dark mode. Data is pushed once a second (Server-Sent
+reason and traffic by protocol over the last 60 s, current settings and
+rules, and every counter in a table; light and dark mode. Data is pushed once a second (Server-Sent
 Events); the server listens on 127.0.0.1 only. Run `demo/syn_flood.sh` in
 another terminal to watch a flood being dropped. API: `GET /api/stats` (latest snapshot), `GET /events` (stream).
 

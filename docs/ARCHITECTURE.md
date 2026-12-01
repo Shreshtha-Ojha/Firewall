@@ -31,8 +31,8 @@ flowchart LR
     L -- pin --> P["/sys/fs/bpf/xdp_fw/{stats,src_rules,port_rules,conntrack,config}"]
     L -- "bpf_xdp_attach (netlink)" --> V[veth0 XDP hook]
     L -- "bpf_tc_attach (clsact egress)" --> TE[veth0 TC egress]
-    S["fw stats [--json]"] -- bpf_obj_get --> P
-    D["dashboard/server.py<br/>(poller thread)"] -- "runs every 1 s" --> S
+    S["fw stats / fw list [--json]"] -- bpf_obj_get --> P
+    D["dashboard/server.py<br/>(poller thread)"] -- "runs both every 1 s" --> S
     B["browser: dashboard/index.html<br/>(rates, charts, table)"] -- "GET /events (SSE)" --> D
     P -. refers to .-> K
     U["fw unload veth0"] -- detach + unlink pins --> V
