@@ -397,7 +397,8 @@ function renderChart(c) {
     svg.append(c.hover);
     return hide(c);
   }
-  for (const s of series) {
+  // Paint in reverse so slot 1 ends on top where lines overlap (e.g. all at 0).
+  for (const s of [...series].reverse()) {
     let d = "", pen = false;
     for (const p of pts) {
       if (p.gap) { pen = false; continue; }   // break the line at resets / outages
@@ -408,7 +409,7 @@ function renderChart(c) {
       "stroke-linejoin": "round", "stroke-linecap": "round" }));
   }
   const last = pts[pts.length - 1];
-  if (!last.gap) for (const s of series) {
+  if (!last.gap) for (const s of [...series].reverse()) {
     svg.append(el("circle", { cx: x(last.t), cy: y(sum(last.rates, s.keys)), r: 4,
       fill: `var(${s.color})`, stroke: "var(--surface)", "stroke-width": 2 }));
   }
@@ -444,6 +445,7 @@ es.onerror = () => {
   if (prev) history.push({ t: prev.t + 1, gap: true });
   prev = null;
   lastRates = null;
+  renderAll(null);       // show "–", not the last values: we no longer know them
 };
 </script>
 </body>

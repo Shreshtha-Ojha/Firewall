@@ -596,6 +596,20 @@ status-icon SVG written in the page itself.
 
 - Focus loss on every redraw (see the walkthrough); found while reviewing
   the keyboard path, before the first run.
+- **Stale numbers after a disconnect** (seen in the first real screenshot):
+  the status said "Disconnected" but the tiles still showed the last values.
+  A number the page can no longer vouch for must not be shown; `onerror`
+  now re-renders with no data, so tiles and table show "–".
+- **The wrong series looked active when all lines were at 0**: lines drawn
+  later cover earlier ones, so Malformed (drawn last) appeared to be the only
+  line. Series are now painted in reverse, so slot 1 (SYN rate limit / TCP)
+  is on top.
+- **"All zeros" is not a bug:** with the firewall loaded and no traffic on
+  veth0, every counter is 0. Generate traffic from the netns, e.g.
+  `sudo ip netns exec test ping -i 0.2 10.0.0.1` and
+  `sudo ip netns exec test timeout 15 hping3 -S --flood -a 10.0.0.100 -p 9000 10.0.0.1`.
+  (`demo/syn_flood.sh` unloads the firewall when it ends, so the page then
+  shows "Firewall not loaded".)
 - Couldn't screenshot the page in WSL: the bundled headless Chrome needs
   `libnss3` and friends, which aren't installed. The visual check is done
   in the Windows browser instead, first against a fake `fw` that simulates a
@@ -607,7 +621,11 @@ status-icon SVG written in the page itself.
 ```bash
 sudo ./fw load veth0
 sudo dashboard/server.py                     # open http://localhost:8080/
-sudo demo/syn_flood.sh --duration 20         # in another terminal
+# other terminals: some traffic, then a flood
+sudo ip netns exec test ping -i 0.2 10.0.0.1
+sudo ip netns exec test timeout 15 hping3 -S --flood -a 10.0.0.100 -p 9000 10.0.0.1
+# or the full demo (reloads the firewall between scenarios, unloads it at the end):
+sudo demo/syn_flood.sh --duration 20
 ```
 
 Expected: status "Live"; during the flood the hero figure jumps to hundreds
