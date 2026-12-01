@@ -823,6 +823,139 @@ static void fmt_endpoint(char *buf, size_t n, __u32 addr, __u16 port)
     snprintf(buf, n, "%s:%u", ip, ntohs(port));
 }
 
+// ---- fw ct --json: a summary, not the table ----
+// The table can hold CT_MAX_ENTRIES (65536) connections; sending all of them
+// to a dashboard every second would be megabytes per second. Instead fw
+// aggregates here and prints one small JSON object:
+//   {"mono_ns": N, "capacity": N, "total": N, "expired": N,
+//    "by_state": {"SYN_SENT": N, ...},
+//    "top_sources": [{"addr": "a.b.c.d", "conns": N, "halfopen": N, "counted": N}, ...]}
+// total/by_state/top_sources count live entries only; "expired" = entries
+// past their timeout that the kernel hasn't removed yet (lazy expiry).
+// A source is the connection's initiator. "halfopen" = its entries in
+// SYN_SENT/SYN_RECV; "counted" = those carrying CT_HO_COUNTED, i.e. charged
+// against its half-open cap (only connections initiated from outside are).
+
+#define CT_TOP_N 5
+
+struct src_agg {
+    __u32 addr;                   // network order
+    __u32 conns, halfopen, counted;
+    __u8  used;
+};
+
+// Open-addressing hash table, linear probing. Sized at 2x the most entries
+// the conntrack map can hold, so it is never more than half full.
+#define AGG_SLOTS (2 * CT_MAX_ENTRIES)
+_Static_assert((AGG_SLOTS & (AGG_SLOTS - 1)) == 0, "AGG_SLOTS must be a power of two");
+
+static struct src_agg *agg_slot(struct src_agg *tab, __u32 addr)
+{
+    __u32 i = (addr * 2654435761u) & (AGG_SLOTS - 1);   // Knuth's multiplicative hash
+    while (tab[i].used && tab[i].addr != addr)
+        i = (i + 1) & (AGG_SLOTS - 1);
+    tab[i].used = 1;
+    tab[i].addr = addr;
+    return &tab[i];
+}
+
+// Is a ranked before b? More connections first, then more half-open, then
+// lower address (so equal sources come out in a stable order).
+static int src_before(const struct src_agg *a, const struct src_agg *b)
+{
+    if (a->conns != b->conns)       return a->conns > b->conns;
+    if (a->halfopen != b->halfopen) return a->halfopen > b->halfopen;
+    return ntohl(a->addr) < ntohl(b->addr);
+}
+
+static int cmd_conntrack_json(void)
+{
+    int fd = open_pinned("conntrack");
+    if (fd < 0)
+        return 1;
+    struct src_agg *tab = calloc(AGG_SLOTS, sizeof(*tab));
+    if (!tab) {
+        fprintf(stderr, "out of memory\n");
+        close(fd);
+        return 1;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    __u64 now = (__u64)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+
+    __u64 by_state[CT_STATE_MAX] = { 0 }, total = 0, expired = 0;
+    struct ct_key cur, next;
+    void *prev = NULL;
+    while (!bpf_map_get_next_key(fd, prev, &next)) {
+        struct ct_entry e;
+        // An entry can disappear between get_next_key and lookup (expired
+        // and deleted by the kernel, or evicted); just skip it.
+        if (!bpf_map_lookup_elem(fd, &next, &e)) {
+            __u64 idle = now > e.last_seen_ns ? now - e.last_seen_ns : 0;
+            if (idle > ct_timeout_s(e.state) * 1000000000ull) {
+                expired++;
+            } else {
+                __u32 st = e.state & CT_STATE_MASK;
+                if (st < CT_STATE_MAX)
+                    by_state[st]++;
+                total++;
+                struct src_agg *a = agg_slot(tab, e.orig_is_lo ? next.addr_lo : next.addr_hi);
+                a->conns++;
+                if (st == CT_SYN_SENT || st == CT_SYN_RECV)
+                    a->halfopen++;
+                if (e.state & CT_HO_COUNTED)
+                    a->counted++;
+            }
+        }
+        cur = next;
+        prev = &cur;
+    }
+    int rc = 0;
+    if (errno != ENOENT) {
+        fprintf(stderr, "iteration failed: %s\n", strerror(errno));
+        rc = 1;
+    }
+    close(fd);
+
+    // Top N by insertion into a small sorted array: O(slots * N).
+    struct src_agg top[CT_TOP_N];
+    int ntop = 0;
+    for (size_t i = 0; !rc && i < AGG_SLOTS; i++) {
+        if (!tab[i].used)
+            continue;
+        int pos = ntop;
+        while (pos > 0 && src_before(&tab[i], &top[pos - 1]))
+            pos--;
+        if (pos >= CT_TOP_N)
+            continue;
+        int last = ntop < CT_TOP_N ? ntop : CT_TOP_N - 1;
+        memmove(&top[pos + 1], &top[pos], (last - pos) * sizeof(top[0]));
+        top[pos] = tab[i];
+        if (ntop < CT_TOP_N)
+            ntop++;
+    }
+    free(tab);
+    if (rc)
+        return rc;
+
+    printf("{\"mono_ns\": %llu, \"capacity\": %u, \"total\": %llu, \"expired\": %llu, \"by_state\": {",
+           (unsigned long long)now, CT_MAX_ENTRIES,
+           (unsigned long long)total, (unsigned long long)expired);
+    for (int s = CT_SYN_SENT; s < CT_STATE_MAX; s++)
+        printf("%s\"%s\": %llu", s > CT_SYN_SENT ? ", " : "", ct_state_names[s],
+               (unsigned long long)by_state[s]);
+    printf("}, \"top_sources\": [");
+    for (int i = 0; i < ntop; i++) {
+        char ip[INET_ADDRSTRLEN];
+        struct in_addr a = { .s_addr = top[i].addr };
+        inet_ntop(AF_INET, &a, ip, sizeof(ip));
+        printf("%s{\"addr\": \"%s\", \"conns\": %u, \"halfopen\": %u, \"counted\": %u}",
+               i ? ", " : "", ip, top[i].conns, top[i].halfopen, top[i].counted);
+    }
+    printf("]}\n");
+    return 0;
+}
+
 static int cmd_conntrack(void)
 {
     int fd = open_pinned("conntrack");
@@ -889,7 +1022,7 @@ static void usage(const char *prog)
             "  %s set syn-burst <N|default>\n"
             "  %s set halfopen-max <N|default|off>\n"
             "  %s list [--json]\n"
-            "  %s conntrack | ct\n",
+            "  %s conntrack | ct [--json]   (--json: summary by state and top sources)\n",
             prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
@@ -917,6 +1050,9 @@ int main(int argc, char **argv)
         return cmd_list(1);
     if (argc == 2 && (!strcmp(argv[1], "conntrack") || !strcmp(argv[1], "ct")))
         return cmd_conntrack();
+    if (argc == 3 && (!strcmp(argv[1], "conntrack") || !strcmp(argv[1], "ct")) &&
+        !strcmp(argv[2], "--json"))
+        return cmd_conntrack_json();
     usage(argv[0]);
     return 2;
 }

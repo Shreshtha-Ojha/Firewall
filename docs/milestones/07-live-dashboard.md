@@ -16,8 +16,9 @@
 - **Step 4a: settings and rules (`fw list --json`) on the page**, plus
   `demo/traffic.sh` and a no-traffic hint: done 2026-12-01 (`tests/run.sh`
   section 21; full suite 148/148; page checked live with traffic.sh).
-- Step 4b: connection-tracking summary (`fw ct --json`: connections by state,
-  top sources). Planned.
+- **Step 4b: connection-tracking summary (`fw ct --json`) on the page**:
+  written 2026-12-01; aggregation checked against a Python reference on 200
+  random tables; `tests/run.sh` (section 22) not yet run.
 
 The plan for steps 2–4 may change as we build.
 
@@ -843,3 +844,185 @@ sudo tests/run.sh                  # sections 20 and 21
 
 6. **Why skip re-rendering an unchanged config?** Avoids DOM churn every
    second, keeps text selectable, no flicker.
+
+---
+
+## Step 4b: connection-tracking summary
+
+### Goal
+
+The counters say how many SYNs were dropped; they don't say what the
+connection table looks like *right now*: how full it is, how many
+connections are stuck half-open, and **who** holds them. That is the view
+you want during a SYN flood: "10.0.0.100 holds 256 half-open connections,
+which is exactly its cap".
+
+### Concepts
+
+**Summarise where the data is.** The conntrack map holds up to 65,536
+entries. Printing all of them as JSON every second would be several MB/s
+through a pipe, a parser and an SSE stream, just to be counted again in
+the browser. So `fw ct --json` does the counting in C and prints a few
+hundred bytes. General rule: move the computation to the data, not the
+data to the computation.
+
+**Open-addressing hash table.** To count connections *per source address*
+we need a map from address → counters. C has no built-in dictionary, so we
+use the simplest correct one: an array of slots; hash the address to a
+slot; if it's taken by another address, try the next slot (*linear
+probing*). With at most 65,536 distinct sources and 131,072 slots the table
+is never more than half full, so probes stay short and a free slot always
+exists. The hash is Knuth's multiplicative hash: multiply by 2654435761
+(≈ 2³² / golden ratio) and keep the low bits; it spreads consecutive
+addresses (10.0.0.1, 10.0.0.2, ...) across the table.
+
+**Top-N by insertion.** Sorting all sources to take the first 5 is
+wasteful. Instead keep a sorted array of at most 5; for each source, find
+its position from the end and shift the rest down (dropping the 6th).
+That's O(sources × 5).
+
+**Three different "half-open" numbers per source:**
+
+| Field | Meaning |
+|---|---|
+| `halfopen` | its entries currently in SYN_SENT or SYN_RECV |
+| `counted` | its entries carrying `CT_HO_COUNTED`, i.e. charged against its `halfopen-max` cap (only connections initiated from outside are) |
+| cap | the `halfopen-max` setting, from `fw list --json` |
+
+The page shows `counted / cap` and flags a source "at cap" (icon + label).
+
+**Expired entries are separate.** Conntrack expiry is lazy (milestone 5):
+an entry past its timeout stays in the map until a packet touches it or the
+LRU evicts it. Counting those as live would overstate the table, so they
+are reported as `expired` and left out of everything else, using the same
+`ct_timeout_s()` as the kernel.
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `fw.c` | `cmd_conntrack_json()`: one pass over the map, per-state counts, per-source aggregation (`agg_slot()`, `src_before()`), top 5; `main` accepts `ct --json`; usage |
+| `dashboard/server.py` | Each poll also runs `fw ct --json` → `"conntrack"` (or `"conntrack_error"`) |
+| `dashboard/index.html` | "Connection tracking" card: fill level, connections by state (bars), top initiators with `counted / cap` |
+| `tests/run.sh` | Section 20: snapshot has `conntrack`; new section 22 |
+
+### Code walkthrough
+
+JSON shape (one line, wrapped):
+
+```json
+{"mono_ns": N, "capacity": 65536, "total": 5, "expired": 0,
+ "by_state": {"SYN_SENT": 5, "SYN_RECV": 0, "ESTABLISHED": 0, "FIN_WAIT": 0, "CLOSED": 0},
+ "top_sources": [{"addr": "10.0.0.4", "conns": 5, "halfopen": 5, "counted": 5}]}
+```
+
+**The probe loop:**
+
+```c
+__u32 i = (addr * 2654435761u) & (AGG_SLOTS - 1);
+while (tab[i].used && tab[i].addr != addr)
+    i = (i + 1) & (AGG_SLOTS - 1);
+```
+
+`& (AGG_SLOTS - 1)` is `% AGG_SLOTS` for a power of two (a
+`_Static_assert` enforces that); it also makes the probe wrap around the
+end of the array.
+
+**Top-N insertion:**
+
+```c
+int pos = ntop;
+while (pos > 0 && src_before(&tab[i], &top[pos - 1]))
+    pos--;                                   // walk up while we beat the one above
+if (pos >= CT_TOP_N) continue;               // not in the top 5
+memmove(&top[pos + 1], &top[pos], (last - pos) * sizeof(top[0]));
+top[pos] = tab[i];
+```
+
+`src_before()` orders by connections, then half-open, then address, so
+ties always come out in the same order (otherwise the page's table would
+shuffle every second).
+
+**Entries vanishing mid-iteration.** Between `get_next_key` and
+`lookup_elem` the kernel may delete an entry (expiry, LRU eviction). The
+lookup then fails and the entry is skipped; iteration continues from the
+key we already have. Same pattern as the text `fw ct`.
+
+**Testing without root.** The C was compiled into a harness with the three
+BPF calls (`bpf_obj_get`, `bpf_map_get_next_key`, `bpf_map_lookup_elem`)
+redirected by `#define` to a fake in-memory table, and its output compared
+with a Python reference implementation on 200 random tables (states,
+counted bits, idle times around each timeout, ties). Then `tests/run.sh`
+checks it on the real map.
+
+### Design decisions
+
+- **Summary only in JSON;** the full table stays in the text `fw ct`.
+  A consumer that wants every connection can parse that or we add a
+  separate option later.
+- **"Source" = initiator**, not "lo"/"hi" of the normalised key: that's the
+  side that opened the connection, and the side the half-open cap is about.
+- **Top 5, fixed.** Enough to spot a flooder; a fixed small number keeps the
+  JSON and the page bounded.
+- **One full scan per second.** 65,536 entries × 2 syscalls is tens of ms
+  at worst. `bpf_map_lookup_batch()` could do it in a few syscalls; not
+  needed at this size and rate.
+- **Bars for states, one colour.** States are categories of *one* measure
+  (a count), so they get one colour with the value printed at the bar end;
+  colour-coding each state would suggest five different series.
+
+### Problems hit
+
+None so far; this step was test-driven against the reference before the
+first root run.
+
+### How to test it
+
+```bash
+make
+sudo ./fw load veth0
+sudo ./fw ct --json | python3 -m json.tool
+sudo dashboard/server.py              # http://localhost:8080/
+sudo demo/traffic.sh                  # another terminal
+```
+
+Expected on the page during traffic.sh's flood: "Connection tracking"
+shows ~256 entries in SYN sent, and the top initiator 10.0.0.100 with
+`256 / 256` and the "at cap" flag; 10.0.0.2 below it with its few
+connections from the TCP attempts. `sudo tests/run.sh` section 22 checks an
+empty table and 5 spoofed half-open connections exactly.
+
+### Viva / interview questions
+
+1. **Why does `fw` aggregate instead of sending the whole table?** Up to
+   65,536 entries per second would be megabytes of JSON; the summary is a
+   few hundred bytes. Move computation to the data.
+
+2. **How does linear probing find a free slot, and why is that
+   guaranteed here?** It tries consecutive slots after the hashed one; the
+   table has twice as many slots as possible sources, so it's at most half
+   full.
+
+3. **Why multiply by 2654435761?** Multiplicative hashing with a constant
+   near 2³²/φ spreads nearby keys (consecutive IPs) across the table.
+
+4. **How do you get the top 5 without sorting everything?** Insertion into
+   a 5-element sorted array: O(n·k) with k = 5.
+
+5. **Why a deterministic tie-break?** So equal sources don't swap places on
+   every refresh.
+
+6. **What's the difference between `halfopen` and `counted`?** State vs
+   accounting: `counted` entries are the ones charged against the cap
+   (externally initiated, still half-open).
+
+7. **Why exclude expired entries?** Lazy expiry leaves dead entries in the
+   map; counting them would overstate load. Same timeout function as the
+   kernel.
+
+8. **How did you test map-reading code without root?** Redirected the BPF
+   calls to a fake table with `#define` and compared against a Python
+   reference on random inputs.
+
+9. **What could happen between `get_next_key` and `lookup_elem`?** The
+   kernel can delete the entry; the lookup fails and the entry is skipped.

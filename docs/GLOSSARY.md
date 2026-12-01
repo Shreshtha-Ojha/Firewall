@@ -213,6 +213,10 @@ of connections waiting on a listening socket. Bounds both the SYN queue
 (half-open) and the accept queue (completed, not yet `accept()`ed). Capped
 by `net.core.somaxconn`.
 
+**Linear probing (open addressing)** — A hash-table scheme where every
+entry lives in one array; on a collision, try the next slot. Simple and
+fast while the table is well below full.
+
 **Lock-free** — Concurrency technique where threads never block on a lock;
 conflicts are detected (e.g. by CAS failing) and retried.
 

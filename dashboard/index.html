@@ -82,6 +82,13 @@
   .cfg td:first-child { white-space: nowrap; }
   .cfg ul { margin: 0; padding: 0; list-style: none; }
   .cfg li { padding: 6px 0; border-bottom: 1px solid var(--grid); }
+  .bars { display: grid; grid-template-columns: max-content 1fr; gap: 6px 12px; align-items: center; margin-top: 4px; }
+  .bars .lbl { color: var(--text-2); font-size: 13px; }
+  .bars .track { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .bars .bar { height: 14px; background: var(--s1); border-radius: 0 4px 4px 0; flex: none; }
+  .bars .v { font-variant-numeric: tabular-nums; font-size: 13px; }
+  .flag { display: inline-flex; align-items: center; gap: 4px; color: var(--text-2); font-size: 13px; margin-left: 6px; }
+  .flag svg { width: 12px; height: 12px; }
   footer { color: var(--text-2); font-size: 13px; margin-top: 16px; }
 </style>
 </head>
@@ -132,6 +139,14 @@
     <div class="chart" id="c-traffic"></div>
     <p class="sub" style="font-size:13px;margin-top:6px">Packets dropped by a source rule or as malformed
       are counted only under drops, so this chart is not the total packet rate.</p>
+  </section>
+
+  <section class="card" aria-labelledby="h-ct">
+    <div class="card-head">
+      <h2 id="h-ct">Connection tracking</h2>
+      <span class="sub" id="ct-sub"></span>
+    </div>
+    <div class="cfg" id="ct"><p class="empty">No data</p></div>
   </section>
 
   <section class="card" aria-labelledby="h-config">
@@ -248,6 +263,7 @@ function onSnapshot(snap) {
     lastRates = null;
     renderAll(null);
     renderConfig(null);
+    renderConntrack(null);
     return;
   }
   setStatus("good", "Live");
@@ -279,6 +295,7 @@ function onSnapshot(snap) {
   document.getElementById("note").textContent = [resetNote, hint].filter(Boolean).join(" ");
   renderAll(stats);
   renderConfig(snap);
+  renderConntrack(snap);
 }
 
 // fw's setting names -> what they are, for people.
@@ -291,6 +308,76 @@ const SETTING_LABELS = {
 };
 
 // ---------- rendering ----------
+const CT_STATES = [
+  ["SYN_SENT", "SYN sent (half-open)"],
+  ["SYN_RECV", "SYN received (half-open)"],
+  ["ESTABLISHED", "Established"],
+  ["FIN_WAIT", "Closing (FIN seen)"],
+  ["CLOSED", "Closed"],
+];
+
+function renderConntrack(snap) {
+  const box = document.getElementById("ct");
+  const sub = document.getElementById("ct-sub");
+  const ct = snap && snap.conntrack;
+  if (!ct) {
+    sub.textContent = "";
+    box.replaceChildren(el("p", { class: "empty" },
+      snap && snap.conntrack_error ? "fw ct: " + snap.conntrack_error : "No data"));
+    return;
+  }
+  sub.textContent = `${full(ct.total)} tracked of ${full(ct.capacity)}` +
+    (ct.expired ? ` · ${full(ct.expired)} expired, awaiting removal` : "");
+
+  // By state: one series (counts per category) -> one colour, value at the bar end.
+  const states = el("div");
+  const bars = el("div", { class: "bars", role: "list" });
+  const max = Math.max(1, ...CT_STATES.map(([k]) => ct.by_state[k] || 0));
+  for (const [k, label] of CT_STATES) {
+    const n = ct.by_state[k] || 0;
+    const track = el("div", { class: "track" });
+    const bar = el("div", { class: "bar" });
+    bar.style.width = n ? `max(2px, calc((100% - 64px) * ${n / max}))` : "0";
+    track.append(bar, el("span", { class: "v" }, full(n)));
+    const lbl = el("div", { class: "lbl", role: "listitem" }, label);
+    bars.append(lbl, track);
+  }
+  states.append(el("h3", {}, "Connections by state"), bars);
+
+  // Top sources, with their half-open usage against the cap.
+  const cfgHo = snap.config && snap.config.settings.find(x => x.name === "halfopen-max");
+  const cap = cfgHo ? cfgHo.value : null;          // number, or "off"
+  const srcs = el("div");
+  const t = el("table");
+  const head = el("tr");
+  for (const [h, num] of [["Initiator", false], ["Connections", true], ["Half-open", true],
+                          [cap === "off" ? "Counted (no cap)" : "Counted / cap", true]])
+    head.append(el("th", num ? { class: "num" } : {}, h));
+  const thead = el("thead"); thead.append(head);
+  const tb = el("tbody");
+  if (!ct.top_sources.length) {
+    const tr = el("tr"); const td = el("td", { class: "empty", colspan: "4" }, "no connections");
+    tr.append(td); tb.append(tr);
+  }
+  for (const src of ct.top_sources) {
+    const tr = el("tr");
+    const counted = el("td", { class: "num" },
+      typeof cap === "number" ? `${full(src.counted)} / ${full(cap)}` : full(src.counted));
+    if (typeof cap === "number" && src.counted >= cap) {
+      const f = el("span", { class: "flag" });
+      f.innerHTML = '<svg viewBox="0 0 14 14" aria-hidden="true"><path d="M7 1.5 13 12.5H1Z" fill="var(--warning)"/></svg>';  // static
+      f.append("at cap");
+      counted.append(f);
+    }
+    tr.append(el("td", {}, src.addr), el("td", { class: "num" }, full(src.conns)),
+              el("td", { class: "num" }, full(src.halfopen)), counted);
+    tb.append(tr);
+  }
+  t.append(thead, tb);
+  srcs.append(el("h3", {}, "Top initiators"), t);
+  box.replaceChildren(states, srcs);
+}
+
 let configShown = null;   // JSON text currently rendered (skip identical redraws)
 function renderConfig(snap) {
   const key = snap ? JSON.stringify(snap.config || snap.config_error || null) : null;
@@ -530,6 +617,7 @@ es.onerror = () => {
   lastRates = null;
   renderAll(null);       // show "–", not the last values: we no longer know them
   renderConfig(null);
+  renderConntrack(null);
 };
 </script>
 </body>

@@ -117,7 +117,8 @@ reload() {   # reload [--debug] : fresh maps, default settings
 # close together, and a reused (src port -> dst port) 4-tuple hits an existing
 # conntrack entry instead of creating a new one (ct_new would be off).
 # Bases in use: 30000 (s5), 31000 (s8), 32000/32100 (s9), 33000 (s15),
-# 40000 -k (s6, s13: same tuple on purpose), 41000-44000 (s17), 46000-50000 (s18).
+# 40000 -k (s6, s13: same tuple on purpose), 41000-44000 (s17), 46000-50000 (s18),
+# 51000 (s22).
 hp() { "${NSX[@]}" hping3 "$@" >/dev/null 2>&1; }
 
 # ---------------------------------------------------------------------------
@@ -546,7 +547,8 @@ import json, sys
 j = json.load(sys.stdin)
 assert {\"seq\", \"mono_ns\", \"stats\"} <= set(j), j
 assert \"syn_limited\" in j[\"stats\"] and \"tcp\" in j[\"stats\"]
-assert {s[\"name\"] for s in j[\"config\"][\"settings\"]} >= {\"ipv6\", \"syn-rate\"}, j'"
+assert {s[\"name\"] for s in j[\"config\"][\"settings\"]} >= {\"ipv6\", \"syn-rate\"}, j
+assert j[\"conntrack\"][\"capacity\"] == 65536, j'"
     # /events never ends by itself; read for 1.5 s (curl exits 28 on timeout).
     curl -sN --max-time 1.5 $URL/events >"$TMP/sse" 2>/dev/null
     check "/events: >= 3 snapshots in 1.5 s, seq and mono_ns increasing" python3 -c '
@@ -609,6 +611,28 @@ assert j[\"port_rules\"] == [{\"proto\": \"udp\", \"port\": 5353, \"action\": \"
 check "text output unchanged in shape" sh -c "$FW list | grep -qx '  10.9.0.0/16 -> drop' && $FW list | grep -Eq '^  syn-rate +50 SYN/s per source\$'"
 check_exit "list with unknown option rejected" 2 "$FW" list --xml
 reload                                     # back to defaults for anything after
+
+# ---------------------------------------------------------------------------
+section "22. fw ct --json (connection-table summary)"
+# ---------------------------------------------------------------------------
+reload                                     # empty table
+check "empty table: zero everywhere" sh -c "$FW ct --json | python3 -c '
+import json, sys
+j = json.load(sys.stdin)
+assert j[\"capacity\"] == 65536 and j[\"total\"] == 0 and j[\"top_sources\"] == [], j
+assert set(j[\"by_state\"]) == {\"SYN_SENT\", \"SYN_RECV\", \"ESTABLISHED\", \"FIN_WAIT\", \"CLOSED\"}, j
+assert not any(j[\"by_state\"].values()), j'"
+# 5 SYNs from a spoofed source nobody answers ARP for: 5 half-open entries,
+# all counted against 10.0.0.4's cap (see section 18).
+hp -S -c 5 -i u1000 -a 10.0.0.4 -s 51000 -p 9002 10.0.0.1
+check "5 half-open from 10.0.0.4: by_state and top source exact" sh -c "$FW ct --json | python3 -c '
+import json, sys
+j = json.load(sys.stdin)
+assert j[\"by_state\"][\"SYN_SENT\"] == 5 and j[\"total\"] == 5, j
+assert j[\"top_sources\"] == [{\"addr\": \"10.0.0.4\", \"conns\": 5, \"halfopen\": 5, \"counted\": 5}], j'"
+check "text and JSON agree on the count" sh -c "[ \$($FW ct | tail -1 | cut -d' ' -f1) -eq 5 ]"
+check_exit "ct with unknown option rejected" 2 "$FW" ct --xml
+reload
 
 # ---------------------------------------------------------------------------
 printf '\n%s%d passed, %d failed, %d skipped%s  (%ds)\n' \

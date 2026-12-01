@@ -7,10 +7,13 @@ Polls `fw stats --json` once per interval and serves the latest snapshot:
   GET /api/stats    latest snapshot, one JSON object
   GET /events       Server-Sent Events: one "data: <snapshot>" per poll
 
-A snapshot is `fw stats --json` plus `fw list --json` and a sequence number:
+A snapshot is `fw stats --json` + `fw list --json` + `fw ct --json` and a
+sequence number:
   {"seq": 17, "mono_ns": N, "stats": {...},
-   "config": {"settings": [...], "src_rules": [...], "port_rules": [...]}}
-If only `fw list` fails, "config" is replaced by "config_error". When
+   "config": {"settings": [...], "src_rules": [...], "port_rules": [...]},
+   "conntrack": {"total": N, "by_state": {...}, "top_sources": [...], ...}}
+If `fw list` or `fw ct` fails, its key is replaced by "config_error" /
+"conntrack_error"; the counters are still delivered. When
 `fw stats` fails (e.g. firewall not loaded):
   {"seq": 17, "mono_ns": N, "error": "first line of fw's stderr"}
 
@@ -66,11 +69,12 @@ class Poller:
         if err:
             snap = {"error": err}
         else:
-            config, err = self.run_fw("list")
-            if err:
-                snap["config_error"] = err
-            else:
-                snap["config"] = config
+            for key, cmd in (("config", "list"), ("conntrack", "ct")):
+                data, err = self.run_fw(cmd)
+                if err:
+                    snap[key + "_error"] = err
+                else:
+                    snap[key] = data
         # Same clock as fw's mono_ns (CLOCK_MONOTONIC), for error snapshots.
         snap.setdefault("mono_ns", time.monotonic_ns())
         with self.cond:

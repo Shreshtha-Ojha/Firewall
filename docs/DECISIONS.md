@@ -74,3 +74,5 @@
 | 2026-12-01 | JSON settings carry the effective value + `default` flag + human `text`, not the stored 0/0xFFFFFFFF encoding | Consumers don't need to know the internal "0 = default" convention |
 | 2026-12-01 | Dashboard stays read-only (no buttons to change settings) | A root process executing HTTP-supplied commands needs auth/CSRF/validation; out of scope |
 | 2026-12-01 | `demo/traffic.sh` for dashboard viewing: varied traffic + periodic short flood, never touches the firewall; page hints at it after 10 s of all-zero rates | An idle lab shows only zeros, which looked like a bug twice; reloading (as syn_flood.sh does) would break the history |
+| 2026-12-01 | `fw ct --json` prints a summary (by state, top 5 initiators with half-open/counted), aggregated in C with an open-addressing table; full table stays text-only | Up to 65,536 entries/s as JSON would be MB/s; the summary is bytes |
+| 2026-12-01 | C aggregation tested without root via `#define`-redirected BPF calls and a Python reference on random tables | Map-reading code is otherwise only testable as root; random tables cover ties and timeout edges |
