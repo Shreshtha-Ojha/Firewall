@@ -5,8 +5,8 @@
   2026-12-01 (`tests/run.sh` section 19; full suite 136/136).
 - **Step 2: dashboard server (`dashboard/server.py`)**: polls
   `fw stats --json` and pushes each snapshot to browsers (Server-Sent
-  Events), localhost only. Written 2026-12-01, smoke-tested with a fake `fw`;
-  `tests/run.sh` section 20 not yet run.
+  Events), localhost only. Done 2026-12-01 (`tests/run.sh` section 20;
+  full suite 142/142).
 - Step 3: the web page: live counters and per-second rate charts (traffic,
   drops by reason). Planned.
 - Step 4: more data: settings and a conntrack summary (connections by state,
