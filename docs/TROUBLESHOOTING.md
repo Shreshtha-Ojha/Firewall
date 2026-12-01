@@ -197,6 +197,15 @@ Editing `xdp_fw.c` changes nothing until `fw` is rebuilt.
 works): the running firewall was loaded by an *older* `fw` that didn't have
 that map yet. Reload with the new binary: `fw unload veth0` + `fw load veth0`.
 
+### `libbpf: failed to mkdir /sys/fs/bpf/xdp_fw/<map>: No such file or directory`
+Followed by `failed to auto-pin` and `failed to load BPF program: No such
+file or directory`.
+**Cause:** bpffs isn't mounted at `/sys/fs/bpf` (seen after a WSL restart);
+the directory is then a read-only sysfs stub where nothing can be created.
+Check: `mount | grep bpf` prints nothing.
+**Fix:** since 2026-12-01 `fw load` mounts it automatically ("mounted bpffs at
+/sys/fs/bpf"). By hand: `sudo mount -t bpf bpf /sys/fs/bpf`.
+
 ### `fw load` fails with a libbpf message about reusing a pinned map (parameter / definition mismatch)
 **Cause:** the map definition changed (e.g. `STAT_MAX` grew when new counters
 were added), but the old map is still pinned. libbpf refuses to reuse a pin
@@ -385,6 +394,18 @@ completed their handshake.
   numbers, so crafted packets with the right 4-tuple can move it.
 
 ---
+
+### 6.11 SYN-flood demo numbers look wrong
+- **Legit client succeeds although the queue should be full (cookies off):**
+  it's a "proven" peer (cached TCP metrics). The demo sets
+  `tcp_no_metrics_save=1`; for manual tests run
+  `sudo ip tcp_metrics flush all`.
+- **Half-open count shrinks by itself / higher than the cap:** spoofed
+  sources without ARP entries (failed ARP deletes queued requests), or
+  leftovers of a previous listener (they last ~1 s). `demo/syn_flood.sh`
+  handles both; see milestone 6 step 3, "Problems hit".
+- **`port 9000 already in use`:** a leftover listener; `sudo ss -ltnp
+  'sport = :9000'` shows who.
 
 ## 7. CLI (`fw`) errors
 

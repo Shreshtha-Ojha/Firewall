@@ -19,6 +19,10 @@ accident, or IPv4 stops working.
 **Atomic operation** — A read-modify-write (like "add 1") that can't be
 interrupted halfway by another CPU. `__sync_fetch_and_add` in BPF.
 
+**Backscatter** — The replies a victim sends to spoofed source addresses
+(e.g. SYN-ACKs during a SYN flood). They hit innocent third parties, so a lab
+flood must spoof addresses that keep the replies local.
+
 **Big-endian / little-endian** — The order bytes of a multi-byte number are
 stored in. Big-endian: most significant byte first (used on the network).
 Little-endian: least significant first (x86 CPUs).
@@ -42,6 +46,11 @@ for unit tests and micro-benchmarks.
 
 **bpffs (`/sys/fs/bpf`)** — Special filesystem whose files are references
 ("pins") to BPF maps, programs or links.
+
+**`BPF_FS_MAGIC` / `statfs()`** — `statfs()` reports which filesystem a
+path lives on; bpffs identifies itself with the constant `BPF_FS_MAGIC`.
+`fw load` uses this to check that `/sys/fs/bpf` is really mounted as bpffs
+(after a WSL restart it may be a plain, read-only directory).
 
 **bpftool** — Official command-line tool to inspect and manipulate BPF
 programs and maps.
@@ -175,6 +184,11 @@ prefixes; a lookup returns the most specific stored prefix containing the key.
 **Lifecycle (open / load / attach)** — libbpf's three phases: parse the
 object, create it in the kernel (verifier runs), connect it to a hook.
 
+**Listen backlog** — The `backlog` argument of `listen()`: the maximum number
+of connections waiting on a listening socket. Bounds both the SYN queue
+(half-open) and the accept queue (completed, not yet `accept()`ed). Capped
+by `net.core.somaxconn`.
+
 **Lock-free** — Concurrency technique where threads never block on a lock;
 conflicts are detected (e.g. by CAS failing) and retried.
 
@@ -183,6 +197,13 @@ it up, instead of scanning for dead entries.
 
 **Map (BPF map)** — Kernel-managed key/value storage shared between BPF
 programs and user space.
+
+**Neighbour table (ARP cache)** — The kernel's IP-to-MAC table
+(`ip neigh`). An entry being resolved holds outgoing packets in a small
+queue; if resolution fails (FAILED), those packets are dropped and an ICMP
+host-unreachable is reported to the sender, which for a half-open TCP
+connection deletes it. A `nud permanent` entry is set by hand and never
+re-resolved.
 
 **NAT (Network Address Translation)** — A router rewriting many private
 addresses to one public address. To a server, all those users look like one
@@ -210,6 +231,10 @@ used by `ip` and `bpf_xdp_attach` to attach XDP programs.
 **Normalised key** — A flow key built so both directions of a connection
 produce identical bytes (e.g. smaller endpoint always first).
 
+**`nstat`** — Prints the kernel's network SNMP counters (e.g.
+`TcpExtSyncookiesSent`, `TcpExtListenDrops`). `nstat -saz NAME` shows the
+absolute value without updating nstat's history file.
+
 **Padding (struct padding)** — Unnamed bytes a compiler inserts between
 struct fields for alignment. Their contents are unspecified, which breaks
 map-key matching and trips the verifier's uninitialised-memory check.
@@ -225,6 +250,11 @@ avoiding contention; user space sums the copies.
 **Monotonic clock (`CLOCK_MONOTONIC`)** — Time since boot that never jumps
 backwards; what `bpf_ktime_get_ns()` returns.
 
+**Proven peer** — A remote address for which the kernel has cached TCP
+metrics (an RTT) from an earlier connection. With SYN cookies off and the SYN
+queue ¾ full, the kernel still accepts SYNs from proven peers and drops all
+others. Controlled by `net.ipv4.tcp_no_metrics_save`.
+
 **Qdisc (queueing discipline)** — The TC component attached to an interface
 that decides how packets are queued and scheduled.
 
@@ -234,6 +264,14 @@ allowed per unit of time, usually per source.
 **RCU (Read-Copy-Update)** — Kernel synchronisation scheme where updates
 publish a new copy and free the old one only after current readers finish, so
 readers never block or see half-written data.
+
+**softirq** — "Software interrupt": deferred kernel work, notably receive
+packet processing (including generic XDP and the TCP stack). Its CPU time
+(`/proc/stat`, 7th field) is a rough measure of how much a flood costs the
+victim.
+
+**`ss`** — Socket statistics tool (modern `netstat`). `ss -Hnt state syn-recv
+'sport = :9000'` lists the half-open connections of a listener.
 
 **Spoofing (IP address spoofing)** — Sending packets with a forged source
 address. Replies go to the forged address, so the sender can't complete a
@@ -261,8 +299,19 @@ mid-stream (loose) or only ones it saw start with a SYN (strict).
 **Stateless / stateful firewall** — Stateless judges each packet alone;
 stateful also uses remembered connection state.
 
+**SYN cookies** — Linux's built-in SYN-flood defence
+(`net.ipv4.tcp_syncookies`, on by default): when the SYN queue is full, the
+server stores nothing and encodes the connection's parameters in the
+SYN-ACK's sequence number; the client's ACK brings it back. Costs one
+SYN-ACK per flood SYN and limits TCP options.
+
 **SYN flood** — A denial-of-service attack sending many TCP SYNs that are never
 completed, using up the target's memory for half-open connections.
+
+**SYN queue (request queue)** — Per-listener queue of half-open connections
+(`SYN_RECV` request sockets) waiting for the client's final ACK. Size bounded
+by the listen backlog; entries live until the SYN-ACK retries run out
+(`tcp_synack_retries`, ~63 s by default). A SYN flood tries to fill it.
 
 **Tail merging** — A compiler optimisation: when several code paths end
 with identical instructions, emit them once and jump there. Clang merges the

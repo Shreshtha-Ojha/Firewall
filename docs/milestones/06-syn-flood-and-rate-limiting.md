@@ -1,12 +1,14 @@
 # Milestone 6: SYN-flood mitigation and rate limiting
 
-**Status:** in progress.
+**Status:** done (2026-12-01).
 - **Step 1: per-source SYN rate limit (GCRA, lock-free)**: done, tested
   2026-11-29 (`tests/run.sh` section 17; full suite 113/113).
 - **Step 2: per-source cap on half-open connections**: done, tested
   2026-11-29 (`tests/run.sh` section 18; first run 132/133 because of a
   wrong test assumption, fixed; rerun 133/133).
-- Step 3: flood demo and measurements (`hping3 --flood`): not started.
+- **Step 3: flood demo and measurements (`hping3 --flood`)**: done
+  2026-12-01 (`demo/syn_flood.sh`; raw results in
+  [`docs/results/m6-syn-flood-2026-12-01.txt`](../results/m6-syn-flood-2026-12-01.txt)).
 
 ---
 
@@ -582,3 +584,315 @@ sudo ./fw stats | grep -E 'ct_new|halfopen'  # 2 more created: count reset
     format-string pointer differs per path. Tests should check properties
     (all trace code kept/removed), not compiler output shapes.
 
+
+---
+
+## Step 3: flood demo and measurements
+
+### Goal
+
+Steps 1 and 2 were tested with a few dozen hand-sent SYNs. This step answers
+the question that actually matters: **during a real flood (millions of SYNs),
+can a legitimate client still connect?** We measure it with and without the
+firewall, and with Linux's own defence (SYN cookies) on and off, so we can
+say exactly what each layer contributes, and where per-source limits stop
+helping.
+
+### Concepts
+
+**The SYN queue (a.k.a. request queue).** When a listening socket receives a
+SYN, the kernel creates a small *request socket* (state `SYN_RECV`), replies
+with a SYN-ACK, and waits for the final ACK. Until that ACK arrives the
+connection is *half-open* and occupies a slot in the listener's SYN queue.
+Its size is bounded by the `listen(backlog)` argument (itself capped by
+`net.core.somaxconn`). If no ACK comes, the kernel retransmits the SYN-ACK
+(`net.ipv4.tcp_synack_retries` = 5 times, at 1, 2, 4, 8, 16 s), so one
+spoofed SYN can hold a slot for about a minute.
+
+**SYN flood.** The attacker sends SYNs from forged (spoofed) source
+addresses. Nobody ever sends the final ACK, so the queue fills with
+half-open connections, and a real client's SYN finds no room.
+
+**What Linux does when the queue is (nearly) full** (`tcp_conn_request()`
+in `net/ipv4/tcp_input.c`):
+
+- **SYN cookies on** (`net.ipv4.tcp_syncookies=1`, the default): when the
+  queue is full, the kernel stops storing state. It encodes the connection's
+  details into the sequence number of the SYN-ACK (the "cookie"), and
+  rebuilds the connection from the client's ACK. A flood can't fill what
+  isn't stored. The costs: the server still does work for every flood SYN
+  (one SYN-ACK each), and some TCP options are lost or squeezed.
+- **SYN cookies off:** once the queue is ¾ of `net.ipv4.tcp_max_syn_backlog`
+  full (512 × ¾ = 384 here), SYNs from **unproven** peers are dropped. A peer
+  is "proven" if the kernel has cached TCP metrics (an RTT measurement) for
+  it from an earlier connection. When the queue is completely full, every
+  SYN is dropped.
+- **Queue pruning:** when the queue is more than half the backlog, the
+  kernel retransmits SYN-ACKs for old requests fewer times, so they're
+  thrown out sooner (after ~7 s instead of ~63 s).
+
+**Backscatter.** The victim's SYN-ACKs go to the spoofed addresses, i.e. to
+innocent third parties. A lab demo must not do this to real hosts.
+
+**Why an XDP firewall helps.** XDP drops a flood packet before the kernel
+allocates anything for it: no request socket, no SYN-ACK, no queue slot. The
+per-source limits from steps 1 and 2 decide *which* SYNs to drop.
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `demo/syn_flood.sh` (new) | Runs the three scenarios, collects all counters, prints a table and a per-second timeline of the SYN queue |
+| `demo/tcp_server.py` (new) | Listener on 10.0.0.1:9000 with a configurable backlog; accepts and closes |
+| `demo/legit_client.py` (new) | The "real user": connects every 0.2 s (3 s timeout), prints success count and median / p95 connect time |
+| `fw.c` | `fw load` checks that `/sys/fs/bpf` is bpffs and mounts it if not (`ensure_bpffs()`) |
+| `docs/results/m6-syn-flood-2026-12-01.txt` (new) | Raw output of the final runs |
+
+### Code walkthrough
+
+**The scenarios.** Each scenario is one call of `run_scenario NAME FW NSRC`:
+
+| Scenario | Firewall | Attacker sources |
+|---|---|---|
+| `no-fw` | unloaded | 1 (10.0.0.100) |
+| `fw` | loaded, defaults (100 SYN/s, burst 200, half-open cap 256) | 1 |
+| `fw-multi` | loaded, defaults | 8 (10.0.0.100 to .107) |
+
+Each attacker is `hping3 -S --flood -a 10.0.0.10X -p 9000 10.0.0.1`: SYNs
+as fast as possible, spoofed source, source port incremented per packet so
+every SYN is a new connection. It runs under `timeout -s INT`, because
+hping3 prints its "N packets transmitted" summary on SIGINT.
+
+**Timeline of one scenario:**
+
+```
+t=-0.5  start a fresh listener; wait until no SYN_RECV entries remain
+t=0     snapshot counters; start the queue sampler and the attacker(s)
+t=1     start the legit client (runs DUR-2 s, so it is inside the flood)
+t=DUR   attackers stop; snapshot counters; stop listener and sampler
+```
+
+**Measurements and where they come from:**
+
+| Column | Source |
+|---|---|
+| `sent` | hping3's own statistics |
+| `fw_seen`, `syn_lim`, `ho_lim` | `fw stats` deltas: `tcp`, `syn_limited`, `halfopen_limited` |
+| `synrecv` + timeline | `ss -Hnt state syn-recv 'sport = :9000' \| wc -l`, every 0.1 s |
+| `cookies` | `nstat` `TcpExtSyncookiesSent` delta |
+| `kdrops` | `nstat` `TcpExtListenDrops` delta: every SYN the listener dropped |
+| `legit ok`, `med_ms`, `p95_ms` | `legit_client.py` |
+| `softirq` | `/proc/stat` softirq jiffies delta ÷ (wall time × `CLK_TCK`), as % of one CPU |
+
+**Isolation between scenarios** (each line here fixed a wrong measurement,
+see *Problems hit*):
+
+```bash
+python3 demo/tcp_server.py ... &        # fresh listener per scenario
+for ((i = 0; i < 50; i++)); do          # old half-open entries outlive the
+    [[ -z $(ss -Hnt state syn-recv "sport = :$PORT") ]] && break   # old
+    sleep 0.2                           # listener by up to ~1 s
+done
+```
+
+```bash
+sysctl -qw net.ipv4.tcp_no_metrics_save=1     # legit client stays "unproven"
+ip neigh replace 10.0.0.100 lladdr 02:00:00:00:00:64 dev veth0 nud permanent
+```
+
+All three changes (both sysctls and the ARP entries) are undone by the
+`EXIT` trap, also on Ctrl-C.
+
+**`ensure_bpffs()` in `fw.c`:**
+
+```c
+struct statfs st;
+if (statfs("/sys/fs/bpf", &st) == 0 && st.f_type == BPF_FS_MAGIC)
+    return 0;                                     // already bpffs
+if (mount("bpf", "/sys/fs/bpf", "bpf", 0, NULL))  // = mount -t bpf bpf /sys/fs/bpf
+    ...
+```
+
+`statfs()` reports which filesystem a path is on; `BPF_FS_MAGIC`
+(`<linux/magic.h>`) identifies bpffs. Without the mount, `/sys/fs/bpf` is just
+an empty, read-only sysfs directory, and pinning fails with a misleading
+"No such file or directory".
+
+### Results (2026-12-01, WSL2, generic XDP)
+
+Full output: [`docs/results/m6-syn-flood-2026-12-01.txt`](../results/m6-syn-flood-2026-12-01.txt).
+
+**SYN cookies OFF** (shows what the firewall alone does):
+
+| Scenario | SYNs sent | Dropped in XDP | Peak half-open | Kernel SYN drops | Legit connects |
+|---|---:|---:|---:|---:|---:|
+| no-fw | 3.48 M | – | 385 | 3.46 M | **0 / 2** |
+| fw | 4.38 M | 4.38 M (rate) + 734 (cap) | **256** | 0 | **30 / 30**, 0.2 ms |
+| fw-multi (8 src) | 16.5 M | 16.5 M + 5884 | 385 | 1682 | **0 / 2** |
+
+**SYN cookies ON** (the Linux default):
+
+| Scenario | SYNs sent | Dropped in XDP | Peak half-open | Cookies sent | Legit connects | softirq |
+|---|---:|---:|---:|---:|---:|---:|
+| no-fw | 2.79 M | – | 1025 | 2.75 M | 30 / 30 | 71 % |
+| fw | 4.36 M | 4.36 M + 737 | 256 | 0 | 30 / 30 | 60 % |
+| fw-multi (8 src) | 16.4 M | 16.4 M + 5888 | 1026 | 1063 | 30 / 30 | 172 % |
+
+("0 / 2" means the client was stuck: each attempt used its full 3 s timeout,
+so only 2 fitted in the 6 s window.)
+
+**What the numbers say:**
+
+1. **Without any defence, a single spoofing host denies service.** With
+   cookies off, the queue sits at the ¾ mark (385) and the kernel drops
+   3.46 M SYNs, the legit ones included: 0 successful connects.
+2. **With the firewall, the same flood is harmless.** The rate limit drops
+   99.97 % of the flood in XDP; of the ~1000 SYNs it lets through (burst 200
+   + 100/s × 8 s), the half-open cap admits exactly 256 (`synrecv` is flat at
+   256) and drops the rest (`ho_lim` ≈ 1000 − 256). 256 < 384, so the kernel
+   never starts dropping, and the legit client sees normal 0.2 ms connects.
+3. **Per-source limits don't stop many sources.** With 8 sources the
+   attacker gets 8 × 256 = 2048 half-open slots, more than the kernel's
+   384. Legit connects fail again. Spoofing more sources is free for an
+   attacker, so this is the important limit of this design.
+4. **SYN cookies cover that gap.** With cookies on, all scenarios keep 30/30.
+   The firewall and cookies are layers, not alternatives: the firewall
+   removes 99.9 %+ of the flood cheaply, and cookies handle what gets past
+   it.
+5. **Dropping in XDP is cheaper per packet than letting the kernel answer.**
+   softirq CPU per million flood packets: no-fw 16.9 % and 25.4 %, fw 8.9 %
+   and 13.8 % (cookies off / on), so about **1.8–1.9× cheaper**, and the
+   attacker managed 1.3–1.6× more packets in the same time. An earlier run
+   gave ~2.6×. These figures are noisy and come from *generic* XDP, which
+   runs after the kernel has already allocated an `sk_buff`. Native XDP
+   should widen the gap a lot (measured in milestone 9).
+6. **The firewall's view and the kernel's view agree.** `fw_seen` ≈ `sent`
+   (+ ~120 legit packets); the only SYNs reaching the stack are the ones the
+   limits allowed.
+
+### Design decisions
+
+- **Spoofed sources on the local subnet, with fake permanent ARP entries,
+  instead of `hping3 --rand-source`.** Random sources would make the host
+  send SYN-ACKs to random real internet addresses (backscatter) through the
+  WSL uplink. Local unused addresses keep everything on the machine. The
+  fake ARP entries make the SYN-ACKs actually leave on veth0, to be
+  discarded on the far side (wrong MAC), which is what happens with remote
+  spoofed sources. Without them we measured a lab-only artifact (see
+  *Problems hit*).
+- **Measure the legit client's success, not only counters.** Counters say
+  what the firewall did; only an actual client says whether service
+  survived.
+- **Run with cookies both on and off.** With cookies on (the default),
+  Linux alone keeps the client working, which hides what the firewall
+  contributes. Off isolates the firewall; on shows the real deployment.
+- **`fw load` mounts bpffs itself** rather than putting a `mount` into
+  `setup_net.sh`: the firewall needs it, not the test network, and bpftool
+  behaves the same way.
+- **Not in `tests/run.sh`.** The demo takes ~1 min, needs 100 % of several
+  CPUs and produces noisy timing figures; the test suite checks exact,
+  deterministic counter deltas. The demo's job is to show the effect, not to
+  pass/fail.
+
+### Problems hit
+
+1. **`fw load` failed: `failed to mkdir /sys/fs/bpf/xdp_fw/src_rules: No
+   such file or directory`.** After a WSL restart, bpffs wasn't mounted at
+   `/sys/fs/bpf`. Fixed in `fw load` (`ensure_bpffs()`); added to
+   TROUBLESHOOTING.md.
+2. **Peak half-open count above the cap (710 with a cap of 256).** The new
+   listener's count included the previous scenario's half-open
+   connections: closing a listener doesn't free them at once, each is
+   dropped when its SYN-ACK retransmit timer next fires (~1 s). Fixed by
+   waiting until `ss` shows none before starting.
+3. **The legit client succeeded when it should have failed (fw-multi,
+   cookies off, 26/26).** After its first successful connect, the kernel had
+   cached TCP metrics for 10.0.0.2, so it counted as *proven* and was exempt
+   from the ¾-full drop. Real first-time visitors don't get that. Fixed with
+   `tcp_no_metrics_save=1` for the duration of the demo.
+4. **The SYN queue drained by itself (256 → 213 → 193) although nothing
+   removed entries.** We added a per-second timeline to see this. Cause:
+   with no ARP entry for the spoofed address, the host's SYN-ACKs waited in
+   the neighbour's small unresolved queue (`unres_qlen_bytes`). After ~3 s
+   of unanswered ARP probes the neighbour became FAILED; the kernel sent an
+   ICMP host-unreachable for every queued SYN-ACK back to the local stack,
+   and TCP treated it as a fatal error for those requests (`tcp_req_err()`)
+   and deleted them, ~40 at a time. This is why the legit client got 1 failure and then
+   15 successes. A real flood (remote spoofed sources behind a gateway) has
+   no such effect. Fixed with permanent fake ARP entries. It also explained
+   an unexpected `kdrops = 64`, which disappeared with the fix.
+
+   Lesson: when a measurement looks too good, find the mechanism before
+   publishing it. Here a time series was enough to show it.
+
+### How to test it
+
+```bash
+sudo ./setup_net.sh                       # after a WSL restart
+make
+sudo demo/syn_flood.sh --no-syncookies    # ~35 s; sysctls restored on exit
+sudo demo/syn_flood.sh                    # cookies on (system default)
+# options: --duration S (default 8), --sources N (default 8), --backlog N (default 1024)
+```
+
+Expected (cookies off): `no-fw` legit `0/2`; `fw` legit `30/30` with
+`synrecv` 256 and a flat timeline; `fw-multi` legit `0/2`. With cookies on:
+`30/30` in all three. `sent` varies with CPU speed; the shape doesn't.
+
+Afterwards nothing is left behind: `sysctl net.ipv4.tcp_syncookies`
+shows the old value, `ip neigh show dev veth0` has no 10.0.0.10X entries,
+and the firewall is unloaded.
+
+### Viva / interview questions
+
+1. **What does a SYN flood exhaust, and why does spoofing help the
+   attacker?** The listener's SYN queue (half-open connections). Spoofed
+   sources never send the final ACK, so slots stay taken until the SYN-ACK
+   retries run out (~1 min), and the attacker never receives the replies,
+   so it doesn't need to handle them.
+
+2. **How do SYN cookies work, and what do they cost?** When the queue is
+   full, the server encodes the connection's parameters in the SYN-ACK's
+   sequence number and stores nothing; the client's ACK carries the cookie
+   back and the connection is rebuilt. Cost: a SYN-ACK per flood SYN (CPU
+   and backscatter), and limited TCP options.
+
+3. **If Linux has SYN cookies, why bother with an XDP firewall?** Cookies
+   keep service alive but the kernel still does full work for every flood
+   packet. XDP drops 99.9 %+ of it before any allocation; we measured about
+   half the softirq CPU per packet even in generic mode.
+
+4. **Why did the single-source flood not hurt the legit client with the
+   firewall on?** The half-open cap (256) held the attacker below the
+   kernel's ¾-full threshold (384), so the kernel never dropped SYNs.
+
+5. **Why did eight sources break it?** Limits are per source: 8 × 256 =
+   2048 > 384. An attacker who can spoof N addresses gets N times the
+   allowance. Defences: a global cap, cookies, or validating sources
+   (e.g. SYN proxy / cookies in XDP).
+
+6. **What is a "proven" peer, and how did it distort the first
+   measurement?** A peer with cached TCP metrics from an earlier
+   connection; with cookies off, the kernel lets it through even when the
+   queue is ¾ full. Our client became proven after one success, so it
+   wasn't experiencing what a new visitor would.
+
+7. **What is backscatter, and how did the demo avoid it?** The victim's
+   replies to spoofed addresses. The demo spoofs unused addresses on the
+   local veth subnet, with fake ARP entries, so replies never leave the
+   machine.
+
+8. **Why did the queue shrink by itself in the first runs?** ARP for the
+   spoofed address failed; the kernel turned the queued SYN-ACKs into ICMP
+   host-unreachable errors, and TCP deletes a request on such an error.
+   A lab artifact, fixed with permanent fake ARP entries.
+
+9. **Why aren't these numbers a benchmark?** WSL2, a veth pair, generic XDP
+   (runs after `sk_buff` allocation), and the attacker on the same CPUs as
+   the victim. They show the *direction* of the effect. Real figures need
+   native XDP on real NICs with a separate attacker machine (milestone 9).
+
+10. **Why measure the legit client rather than just the drop counters?**
+    Counters show what the firewall did, not whether service survived; e.g.
+    the firewall could drop the flood and still let enough through to fill
+    the queue (fw-multi).

@@ -53,3 +53,9 @@
 | 2026-11-29 | Self-reset of a source's half-open count after ~32 s without reservations | LRU eviction has no callback, so leaks are unavoidable; the reset bounds them, erring towards allowing |
 | 2026-11-29 | `ct_expired` counted only when this CPU's delete succeeds | Same exactly-once rule as the release |
 | 2026-11-29 | Debug test expects the trace-call count from the compiled object, not the number of `DBG()` sites | Clang tail-merges identical trace paths |
+| 2026-12-01 | SYN-flood demo (`demo/syn_flood.sh`) measures a legit client's connect success, not only counters; three scenarios (no-fw / fw / fw-multi), run with cookies on and off | Only a real client shows whether service survived; cookies off isolates the firewall, on shows real deployment; multi-source shows the limit of per-source defences |
+| 2026-12-01 | Demo spoofs unused 10.0.0.x addresses with permanent fake ARP entries, not `--rand-source` | No backscatter onto real networks; without ARP entries a failed ARP deletes half-open requests (lab-only artifact) |
+| 2026-12-01 | Demo sets `tcp_no_metrics_save=1` and waits for old SYN_RECV entries to drain; restores everything on exit | Otherwise the client becomes a "proven" peer and earlier scenarios leak into later ones |
+| 2026-12-01 | Flood demo is not part of `tests/run.sh` | Slow, CPU-heavy and timing-dependent; the suite checks deterministic counter deltas |
+| 2026-12-01 | `fw load` mounts bpffs at `/sys/fs/bpf` if it isn't mounted (checked with `statfs` / `BPF_FS_MAGIC`) | WSL restarts can leave it unmounted; the error from libbpf is misleading; bpftool does the same |
+| 2026-12-01 | Keep per-source limits as default defence and rely on SYN cookies as backstop; no global cap yet | Measured: per-source limits fully protect against one source but N spoofed sources get N× the allowance |

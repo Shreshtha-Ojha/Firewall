@@ -168,5 +168,22 @@ Changing it requires a reload.
 
 ## Not yet built
 
-SYN-flood step 3 (flood demo and measurements) (M6),
-dashboard (M7), attack demo (M8), benchmarks (M9).
+Dashboard (M7), attack demo (M8), benchmarks (M9).
+
+## Defence in layers (measured, milestone 6 step 3)
+
+```mermaid
+flowchart LR
+    F[SYN flood] --> X{XDP: per-source<br/>rate limit}
+    X -- over rate: drop<br/>~99.9% --> D1[(syn_limited)]
+    X --> H{XDP: per-source<br/>half-open cap}
+    H -- over cap: drop --> D2[(halfopen_limited)]
+    H --> K{Kernel SYN queue}
+    K -- full: SYN cookies<br/>or drop --> C[(cookies / ListenDrops)]
+    K --> L[listener]
+```
+
+One spoofed source is stopped completely by the XDP layers (its half-open
+count stays below the kernel's limit). N spoofed sources get N × the
+per-source allowance and can still fill the queue; SYN cookies are the
+backstop. Numbers: [milestone 6, step 3](milestones/06-syn-flood-and-rate-limiting.md#step-3-flood-demo-and-measurements).

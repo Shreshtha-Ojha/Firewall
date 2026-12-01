@@ -35,6 +35,9 @@
 #include <string.h>
 #include <time.h>              // clock_gettime(CLOCK_MONOTONIC)
 #include <unistd.h>
+#include <sys/mount.h>         // mount (bpffs)
+#include <sys/statfs.h>        // statfs: is /sys/fs/bpf really bpffs?
+#include <linux/magic.h>       // BPF_FS_MAGIC
 #include <linux/if_link.h>     // XDP_FLAGS_*
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
@@ -139,10 +142,32 @@ static int tc_detach_egress(int ifindex, __u32 *prog_id)
     return bpf_tc_detach(&hook, &del);
 }
 
+// Pinned maps live on bpffs, a special in-memory filesystem normally mounted
+// at /sys/fs/bpf. Some systems (WSL2 after a restart) leave /sys/fs/bpf as a
+// plain, read-only sysfs directory; pinning then fails with a confusing
+// "failed to mkdir ...: No such file or directory". Mount it if needed, as
+// bpftool does. Returns 0 if bpffs is (now) mounted.
+static int ensure_bpffs(void)
+{
+    struct statfs st;
+    if (statfs("/sys/fs/bpf", &st) == 0 && st.f_type == BPF_FS_MAGIC)
+        return 0;
+    if (mount("bpf", "/sys/fs/bpf", "bpf", 0, NULL)) {
+        fprintf(stderr, "bpffs is not mounted at /sys/fs/bpf and mounting it "
+                        "failed: %s\nhint: sudo mount -t bpf bpf /sys/fs/bpf\n",
+                strerror(errno));
+        return -1;
+    }
+    printf("mounted bpffs at /sys/fs/bpf\n");
+    return 0;
+}
+
 static int cmd_load(const char *ifname, int debug)
 {
     int ifindex = ifindex_of(ifname);
     if (!ifindex)
+        return 1;
+    if (ensure_bpffs())
         return 1;
 
     // open: parse the embedded ELF, but create nothing in the kernel yet

@@ -15,7 +15,7 @@ iptables and nftables.
 | 4 | User-space control CLI | Done (`load/unload/stats/add/del/list/ct`) |
 | 5 | Connection tracking | Done (both directions, TCP state machine, enforcement, per-state timeouts) |
 | 5.5 | Hardening: debug flag, IPv6 policy, loose pickup, automated tests | Done |
-| 6 | SYN-flood mitigation + rate limiting | Steps 1–2 done (per-source SYN rate limit, half-open cap); step 3 (flood demo) next |
+| 6 | SYN-flood mitigation + rate limiting | Done (per-source SYN rate limit, half-open cap, flood demo with measurements) |
 | 7 | Live web dashboard | — |
 | 8 | Attack demo | — |
 | 9 | Benchmarks vs iptables/nftables | — |
@@ -89,6 +89,16 @@ Exit code 0 = everything passed. On failure it prints which counters moved
 instead; see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 Coverage is listed in [milestone 5.5, step 4](docs/milestones/05.5-hardening.md#step-4-automated-end-to-end-tests).
 
+## SYN-flood demo
+
+```bash
+sudo demo/syn_flood.sh --no-syncookies   # firewall alone (cookies restored afterwards)
+sudo demo/syn_flood.sh                   # with Linux SYN cookies (default)
+```
+Floods 10.0.0.1:9000 with `hping3 --flood` from spoofed sources while a
+legitimate client keeps connecting; compares no firewall, firewall, and
+firewall vs 8 spoofed sources. See [results](#results).
+
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md)
@@ -105,4 +115,15 @@ Coverage is listed in [milestone 5.5, step 4](docs/milestones/05.5-hardening.md#
 
 ## Results
 
-Benchmarks pending (milestone 9).
+**SYN flood (milestone 6, WSL2, generic XDP, SYN cookies off, 8 s flood):**
+
+| Scenario | Flood SYNs | Dropped in XDP | Legit client connects |
+|---|---:|---:|---:|
+| No firewall, 1 spoofed source | 3.5 M | – | 0 % (all timed out) |
+| Firewall, 1 spoofed source | 4.4 M | 99.99 % | 100 %, 0.2 ms |
+| Firewall, 8 spoofed sources | 16.5 M | 99.99 % | 0 % (per-source limits ×8) |
+
+With SYN cookies on, the legit client gets 100 % in all three; the firewall
+roughly halves softirq CPU per flood packet. Details and caveats:
+[milestone 6, step 3](docs/milestones/06-syn-flood-and-rate-limiting.md#step-3-flood-demo-and-measurements).
+Throughput benchmarks vs iptables/nftables: milestone 9.

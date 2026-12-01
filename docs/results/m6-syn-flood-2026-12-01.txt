@@ -1,0 +1,30 @@
+Milestone 6 step 3: SYN-flood demo, final runs (demo/syn_flood.sh)
+WSL2, 12 vCPUs, generic XDP on a veth pair. Raw output, unedited.
+
+$ sudo demo/syn_flood.sh --no-syncookies
+SYN-flood demo  2026-12-01 10:28:23  kernel 6.6.87.2-microsoft-standard-WSL2
+duration 8s, listen backlog 1024, syncookies 0, tcp_max_syn_backlog 512, XDP mode: generic (veth)
+
+scenario  src       sent    fw_seen   syn_lim    ho_lim  synrecv  cookies   kdrops    legit ok   med_ms   p95_ms softirq
+no-fw       1    3483726          -         -         -      385        0  3462942      0/2         nan      nan    59%
+fw          1    4376508    4376628   4375512       734      256        0        0     30/30        0.2      0.3    39%
+fw-multi    8   16524094   16524103  16516145      5884      385        0     1682      0/2         nan      nan   172%
+
+half-open connections on the listener, once per second (flood starts at 0):
+  no-fw     0 385 385 385 385 385 385 385
+  fw        0 256 256 256 256 256 256 256
+  fw-multi  0 385 385 385 385 385 385 385
+
+$ sudo demo/syn_flood.sh
+SYN-flood demo  2026-12-01 10:29:03  kernel 6.6.87.2-microsoft-standard-WSL2
+duration 8s, listen backlog 1024, syncookies 1, tcp_max_syn_backlog 512, XDP mode: generic (veth)
+
+scenario  src       sent    fw_seen   syn_lim    ho_lim  synrecv  cookies   kdrops    legit ok   med_ms   p95_ms softirq
+no-fw       1    2793194          -         -         -     1025  2749148        0     30/30        0.2      0.3    71%
+fw          1    4363717    4363837   4362722       737      256        0        0     30/30        0.2      0.3    60%
+fw-multi    8   16402923   16403045  16394965      5888     1026     1063        0     30/30        0.3      0.4   172%
+
+half-open connections on the listener, once per second (flood starts at 0):
+  no-fw     0 1025 1025 1025 1025 1025 1025 1025
+  fw        0 256 256 256 256 256 256 256
+  fw-multi  0 1026 1026 1026 1026 1026 1026 511
