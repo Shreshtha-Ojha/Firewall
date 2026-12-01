@@ -13,9 +13,9 @@
   and the real firewall (hping3 flood: ~350K SYN/s shown as dropped by the
   SYN rate limit; reloads shown as gaps; unload shown as "Firewall not
   loaded"). Done (`tests/run.sh` section 20; full suite 143/143).
-- **Step 4a: settings and rules (`fw list --json`) on the page**: written
-  2026-12-01; section 21 checked against a stub `fw`; `tests/run.sh` not yet
-  run.
+- **Step 4a: settings and rules (`fw list --json`) on the page**, plus
+  `demo/traffic.sh` and a no-traffic hint: done 2026-12-01 (`tests/run.sh`
+  section 21; full suite 148/148; page checked live with traffic.sh).
 - Step 4b: connection-tracking summary (`fw ct --json`: connections by state,
   top sources). Planned.
 
