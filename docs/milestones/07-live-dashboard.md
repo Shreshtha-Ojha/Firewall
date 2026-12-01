@@ -1,6 +1,6 @@
 # Milestone 7: live web dashboard
 
-**Status:** in progress.
+**Status:** done (2026-12-01).
 - **Step 1: machine-readable counters (`fw stats --json`)**: done
   2026-12-01 (`tests/run.sh` section 19; full suite 136/136).
 - **Step 2: dashboard server (`dashboard/server.py`)**: polls
@@ -22,7 +22,7 @@
   done 2026-12-01; aggregation checked against a Python reference on 200
   random tables (`tests/run.sh` section 22; full suite 151/151).
 
-The plan for steps 2–4 may change as we build.
+The plan was followed; step 4 was split into 4a and 4b to keep steps small.
 
 ---
 
@@ -975,8 +975,22 @@ checks it on the real map.
 
 ### Problems hit
 
-None so far; this step was test-driven against the reference before the
-first root run.
+None; this step was test-driven against the reference before the first
+root run.
+
+### Live check (2026-12-01)
+
+With `demo/traffic.sh` running, the card showed exactly what the traffic
+should produce:
+
+- **10.0.0.100** (the spoofed flooder): 256 connections, 256 half-open,
+  `256 / 256 ▲ at cap`. Its later SYNs show up in the counters as
+  `halfopen_limited` (1,122 at the time, besides 4.09M `syn_limited`).
+- **10.0.0.2**: 10 connections, all CLOSED: traffic.sh's once-a-second
+  attempts to port 9000, where nothing listens, so the host answers RST and
+  the entry goes to CLOSED with its 10 s timeout. 10 s × 1/s = 10.
+- **"25 expired, awaiting removal"**: older CLOSED entries past their
+  timeout, still in the map because expiry is lazy.
 
 ### How to test it
 

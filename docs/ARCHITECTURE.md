@@ -170,7 +170,7 @@ Changing it requires a reload.
 
 ## Not yet built
 
-Dashboard extras (M7 step 4: settings, conntrack summary), attack demo (M8), benchmarks (M9).
+Attack demo (M8), benchmarks (M9).
 
 ## Defence in layers (measured, milestone 6 step 3)
 
