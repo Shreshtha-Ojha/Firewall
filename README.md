@@ -16,7 +16,7 @@ iptables and nftables.
 | 5 | Connection tracking | Done (both directions, TCP state machine, enforcement, per-state timeouts) |
 | 5.5 | Hardening: debug flag, IPv6 policy, loose pickup, automated tests | Done |
 | 6 | SYN-flood mitigation + rate limiting | Done (per-source SYN rate limit, half-open cap, flood demo with measurements) |
-| 7 | Live web dashboard | Steps 1–2 done (`fw stats --json`, dashboard server); step 3 (the page) next |
+| 7 | Live web dashboard | Steps 1–2 done (`fw stats --json`, dashboard server); step 3 (the page) written, being checked |
 | 8 | Attack demo | — |
 | 9 | Benchmarks vs iptables/nftables | — |
 | 10 | Report, diagrams, demo video | — |
@@ -96,8 +96,11 @@ Coverage is listed in [milestone 5.5, step 4](docs/milestones/05.5-hardening.md#
 sudo ./fw load veth0
 sudo dashboard/server.py        # then open http://localhost:8080/ (works from the Windows browser on WSL2)
 ```
-Live counters pushed once a second (Server-Sent Events); listens on
-127.0.0.1 only. API: `GET /api/stats` (latest snapshot), `GET /events` (stream).
+Shows firewall status, drops per second (and the main reason), drops by
+reason and traffic by protocol over the last 60 s, and every counter in a
+table; light and dark mode. Data is pushed once a second (Server-Sent
+Events); the server listens on 127.0.0.1 only. Run `demo/syn_flood.sh` in
+another terminal to watch a flood being dropped. API: `GET /api/stats` (latest snapshot), `GET /events` (stream).
 
 ## SYN-flood demo
 

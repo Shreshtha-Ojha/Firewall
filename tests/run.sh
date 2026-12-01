@@ -556,6 +556,13 @@ for a, b in zip(ev, ev[1:]):
     assert b["seq"] > a["seq"] and b["mono_ns"] > a["mono_ns"], (a, b)
 ' "$TMP/sse"
     check "/ serves the page" sh -c "curl -sf $URL/ | grep -q EventSource"
+    # The page has its own list of counters (names + meanings); a counter
+    # added to fw but not to the page would silently be missing.
+    curl -sf $URL/ >"$TMP/page.html"
+    check "page lists every counter of fw stats" sh -c "
+        for k in \$($FW stats | awk '{print \$1}'); do
+            grep -q \"\\[\\\"\$k\\\",\" $TMP/page.html || { echo \"missing: \$k\"; exit 1; }
+        done"
     check "unknown path is 404" sh -c "[ \$(curl -s -o /dev/null -w '%{http_code}' $URL/nope) = 404 ]"
     "$FW" unload "$IF" >/dev/null 2>&1
     sleep 0.5                              # > one poll interval

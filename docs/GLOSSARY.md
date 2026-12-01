@@ -78,12 +78,20 @@ another thread signals that shared data changed (`threading.Condition`:
 `wait_for(predicate)`, `notify_all()`). The dashboard's SSE threads sleep on
 one until the poller stores a new snapshot.
 
+**Colour-vision deficiency (CVD)** — Reduced ability to tell some colours
+apart (about 1 in 12 men; red-green is most common). Chart colours are
+checked by simulating it, and identity never relies on colour alone.
+
 **Conntrack (connection tracking)** — Remembering the state of each network
 connection so later packets can be judged by the connection they belong to.
 (Milestone 5.)
 
 **5-tuple** — (source IP, source port, destination IP, destination port,
 protocol): what identifies a connection.
+
+**Counter vs rate** — A counter only grows (total events since the map was
+created); a rate is its change per second, computed from two snapshots:
+Δcount / Δtime.
 
 **Counter-delta test** — Snapshot the counters, send known packets, snapshot
 again and check the differences. Shows which code path handled the packets.
@@ -138,6 +146,9 @@ load-time setting.
 
 **Half-open connection** — A TCP connection whose handshake started (SYN
 seen) but never completed. SYN floods create huge numbers of them.
+
+**Hero figure** — The single most important number on a dashboard, shown
+large (here: drops per second).
 
 **Hash map (`BPF_MAP_TYPE_HASH`)** — Map storing arbitrary keys with O(1)
 average lookup; only inserted keys use memory.

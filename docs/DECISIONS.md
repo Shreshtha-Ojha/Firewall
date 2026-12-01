@@ -66,3 +66,7 @@
 | 2026-12-01 | Dashboard server binds 127.0.0.1 only, no bind option, fixed fw argv without a shell | It runs as root; network exposure should need a code change |
 | 2026-12-01 | fw failures become `{"error": ...}` snapshots instead of ending the stream | The page can show why there's no data and recovers automatically |
 | 2026-12-01 | Server forwards raw counters; the page computes rates and handles resets | Keeps the server trivial; rates and totals both needed in the page |
+| 2026-12-01 | Dashboard page is hand-written SVG + inline JS, no chart library or external files | Works offline; no third-party code in a page served by a root process; small enough to study |
+| 2026-12-01 | Page shows exact drops/s (hero) and a drops-by-reason chart; no total packet rate | Every drop path bumps exactly one drop counter; protocol counters miss source-rule and malformed drops, so their sum would be a wrong total |
+| 2026-12-01 | Rates computed in the page from fw's `mono_ns`; a counter decrease = reset → gap in the lines | Reloads recreate maps at zero; gaps avoid fake slopes and negative rates |
+| 2026-12-01 | Chart colours: fixed slot order validated for colour-vision deficiency; legend with values + table so colour never carries meaning alone | Accessibility; four light-mode colours are under 3:1 contrast |

@@ -7,8 +7,10 @@
   `fw stats --json` and pushes each snapshot to browsers (Server-Sent
   Events), localhost only. Done 2026-12-01 (`tests/run.sh` section 20;
   full suite 142/142).
-- Step 3: the web page: live counters and per-second rate charts (traffic,
-  drops by reason). Planned.
+- **Step 3: the dashboard page (`dashboard/index.html`)**: status, headline
+  figures, drops-by-reason and traffic charts (last 60 s), full counter
+  table. Written 2026-12-01; checked against simulated data; real-firewall
+  run and `tests/run.sh` not yet done.
 - Step 4: more data: settings and a conntrack summary (connections by state,
   top sources) as JSON. Planned.
 
@@ -439,3 +441,222 @@ increasing; `/` serves the page; unknown paths get 404; after
 10. **Why are error snapshots better than closing the stream?** The page
     can show *why* there's no data ("firewall not loaded") and recovers by
     itself when the firewall comes back.
+
+---
+
+## Step 3: the dashboard page
+
+### Goal
+
+Turn the stream of snapshots into something a person understands at a
+glance: is the firewall up, how much is it dropping right now and why, what
+traffic is flowing, and what do all the counters say.
+
+### Concepts
+
+**From counters to rates (in the browser).** Each SSE message is a snapshot
+of counters. The page keeps the previous good snapshot and computes, for
+every counter,
+
+```
+rate = (count_now − count_prev) / ((mono_ns_now − mono_ns_prev) / 10⁹)
+```
+
+i.e. events per second over the last interval, using the timestamps from
+`fw` (step 1), not the browser's clock.
+
+**Resets and gaps.** Three things break the "previous snapshot" chain:
+
+| Event | How the page detects it | What it does |
+|---|---|---|
+| Firewall reloaded | a counter is *smaller* than before (maps restart at 0) | inserts a gap, shows "Counters reset at …" |
+| Firewall unloaded | snapshot has `error` | status "Firewall not loaded", gap, forgets the previous snapshot |
+| Server gone | `EventSource` `onerror` | status "Disconnected…", gap; `EventSource` reconnects by itself |
+
+A *gap* is a marker in the history; the chart lifts the pen there, so the
+line breaks instead of drawing a fake slope across the outage. Without the
+reset check, a reload would produce one hugely negative rate.
+
+**Which numbers can honestly be summed.** In `xdp_fw.c` every `XDP_DROP`
+increments **exactly one** of `syn_limited`, `halfopen_limited`,
+`ct_invalid`, `dropped`, `ipv6_dropped`, `malformed`. Their sum is
+therefore the exact drop rate (the hero figure), and the chart can show the
+split by reason. Packet *classes* are different: a packet dropped by a
+source rule increments only `dropped` (it's dropped before L4 parsing) and a
+malformed one only `malformed`. So "TCP + UDP + ICMP + other" is not the
+total packet rate, and the page says so under the traffic chart instead of
+showing a total that's subtly wrong. (A real total would need one more
+counter incremented on every packet; that's a kernel change for later, if
+needed.)
+
+**Chart design rules used** (from the project's data-visualisation
+guidelines):
+
+- **Form follows the job.** The headline question "how much is being dropped
+  right now" is one number, so it's a big figure (the *hero*), not a chart.
+  Change over time → line charts. Exact values of 15 counters → a table.
+- **One y-axis per chart.** Drops and traffic differ in scale and meaning,
+  so they get separate charts, never two scales on one plot.
+- **Colour by identity, in a fixed order.** Each series has a fixed colour
+  slot; series are never recoloured. The slot order was chosen so that
+  neighbouring colours stay distinguishable under colour-vision deficiency
+  (CVD). This was checked with a validator, not by eye: worst adjacent
+  CVD ΔE 11.8 (light) / 10.1 (dark), target ≥ 8.
+- **Never colour alone.** Every chart has a legend with the current value
+  next to each name; all values are also in the table. This matters because
+  four of the light-mode colours have less than 3:1 contrast against white.
+- **Quiet chrome.** 2 px lines, 1 px solid grid lines, no fills, text in
+  text colours (never in the series colour).
+- **Hover and keyboard.** A crosshair snaps to the nearest snapshot and a
+  tooltip lists every series at that moment (values first). The chart is
+  focusable: Tab to it, ← / → to move, Esc to close. Tooltips are an extra,
+  never the only way to see a value.
+- **Dark mode** uses its own colour steps for the dark background (selected,
+  not inverted), following the OS setting.
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `dashboard/index.html` | Rewritten: the real dashboard (inline CSS + JS, no external files) |
+| `tests/run.sh` | Section 20: the page must list every counter `fw stats` prints |
+
+### Code walkthrough
+
+**Series definitions** are data, so adding a counter means adding a row:
+
+```js
+const DROPS = [
+  { label: "SYN rate limit", keys: ["syn_limited"], color: "--s1" },
+  ...
+];
+const TRAFFIC = [
+  { label: "TCP", keys: ["tcp"], color: "--s1" },
+  { label: "Other", keys: ["non_ipv4", "other_l4", "fragment"], color: "--s4" },
+];
+```
+
+A series can sum several counters (`Other`). `color` names a CSS variable,
+so light/dark switching happens in CSS only.
+
+**Snapshot handling (`onSnapshot`)**, the core of the page:
+
+```js
+const reset = dt <= 0 || COUNTERS.some(([k]) => stats[k] < prev.stats[k]);
+if (reset) history.push({ t, gap: true });
+else history.push({ t, rates });         // rates[k] = Δcount / Δt
+history = history.filter(p => p.t >= t - WINDOW_NS);   // keep 60 s
+```
+
+`mono_ns` arrives as a JavaScript number (a double). Doubles are exact
+integers only up to 2⁵³; above that (after ~104 days of uptime) the last
+few nanoseconds get rounded. Rates use differences of ~10⁹ ns, so an error
+of a few ns doesn't matter.
+
+**One persistent `<svg>` per chart.** The first version recreated the
+`<svg>` element on every update. Keyboard focus lives on an element, so a
+keyboard user would have lost focus every second. Now `makeChart()` creates
+the element once and attaches the listeners once, and `renderChart()` only
+replaces its children. The chart state (`c.pointerX` for the mouse,
+`c.fromEnd` for the keyboard) lets the tooltip stay on the same spot or
+snapshot across redraws.
+
+**Nice axis ticks:**
+
+```js
+const raw = max / 4, p = 10 ** Math.floor(Math.log10(raw));
+const step = [1, 2, 2.5, 5, 10].map(m => m * p).find(s => s >= raw);
+```
+
+Aim for ~4 intervals, rounded up to 1, 2, 2.5 or 5 × a power of ten, so
+ticks read 0 / 100K / 200K / 300K / 400K rather than 0 / 97,312 / ....
+
+**No `innerHTML` with data.** Everything that comes from the server
+(counter values, the error message) is inserted with `textContent` via the
+`el()` helper. The error text is `fw`'s stderr; if it were inserted as HTML,
+a crafted string could inject markup. The only `innerHTML` is the fixed
+status-icon SVG written in the page itself.
+
+### Design decisions
+
+- **Hand-written SVG instead of a chart library** (Chart.js, D3): no
+  external files (the page works offline and from a root-owned server with
+  no internet access), ~150 lines of chart code that can be read as course
+  material, full control over the design rules above. Cost: no zoom or pan.
+- **60-second window, rates per poll interval.** Matches the "what is
+  happening now" job. Longer history would need storage on the server (a
+  ring buffer); not needed for a live view.
+- **Drops chart first, hero = drops/s.** For a firewall, *what is being
+  stopped and why* is the main question; traffic is context.
+- **No fake total packet rate**; the note under the traffic chart explains
+  why (see Concepts).
+- **Status uses icon + label + colour**, never colour alone.
+
+### Problems hit
+
+- Focus loss on every redraw (see the walkthrough); found while reviewing
+  the keyboard path, before the first run.
+- Couldn't screenshot the page in WSL: the bundled headless Chrome needs
+  `libnss3` and friends, which aren't installed. The visual check was done in
+  the Windows browser against a fake `fw` that simulates a periodic flood.
+
+### How to test it
+
+```bash
+sudo ./fw load veth0
+sudo dashboard/server.py                     # open http://localhost:8080/
+sudo demo/syn_flood.sh --duration 20         # in another terminal
+```
+
+Expected: status "Live"; during the flood the hero figure jumps to hundreds
+of thousands per second, "mostly SYN rate limit (≈ 99 %)", and the
+drops chart shows the SYN-rate-limit line rising with a small half-open-cap
+line; the TCP line in the traffic chart rises at the same time. The demo
+unloads and reloads the firewall between scenarios, so you'll also see
+"Firewall not loaded" and "Counters reset at …" with gaps in the lines.
+Hover a chart, or Tab to it and use ← / →, to read exact values.
+
+`sudo tests/run.sh` (section 20) checks that the page lists every counter.
+
+### Viva / interview questions
+
+1. **How does the page turn counters into rates?** Difference of two
+   consecutive snapshots divided by the difference of their `mono_ns`
+   timestamps.
+
+2. **How do you detect a firewall reload in the data?** A counter goes
+   down; counters only increase while the maps live, and a reload recreates
+   them at zero.
+
+3. **Why break the line instead of connecting across an outage?** A
+   connecting line would invent values for a period with no data and, at a
+   reset, show a false slope.
+
+4. **Why is "dropped per second" exact but "packets per second" not?**
+   Every drop path increments exactly one drop counter; but some dropped
+   packets (source rule, malformed) never get a protocol counter, so
+   summing protocol counters undercounts.
+
+5. **Why two charts instead of one with two y-axes?** Dual axes invent
+   visual correlations through an arbitrary choice of scales; separate
+   charts with one axis each don't.
+
+6. **How did you make the colours safe for colour-blind readers?** A fixed
+   slot order validated by a script that simulates colour-vision deficiency
+   and checks the distance between adjacent colours; plus legends, values
+   in text, and a table, so colour never carries meaning alone.
+
+7. **Why must chart elements persist between updates?** Keyboard focus and
+   hover state belong to DOM elements; recreating them every second resets
+   focus and makes the chart unusable with a keyboard.
+
+8. **Why `textContent` and not `innerHTML`?** Values and error messages
+   come from outside the page; `textContent` can never be interpreted as
+   markup or script.
+
+9. **Why no chart library?** Offline, no third-party code in a page served
+   by a root process, and the code is small enough to study.
+
+10. **What would you need for a 24-hour history?** Server-side storage of
+    snapshots (a ring buffer or time-series DB) and downsampling; the page
+    only keeps 60 s in memory.

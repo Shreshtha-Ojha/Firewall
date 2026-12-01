@@ -33,7 +33,7 @@ flowchart LR
     L -- "bpf_tc_attach (clsact egress)" --> TE[veth0 TC egress]
     S["fw stats [--json]"] -- bpf_obj_get --> P
     D["dashboard/server.py<br/>(poller thread)"] -- "runs every 1 s" --> S
-    B["browser"] -- "GET /events (SSE)" --> D
+    B["browser: dashboard/index.html<br/>(rates, charts, table)"] -- "GET /events (SSE)" --> D
     P -. refers to .-> K
     U["fw unload veth0"] -- detach + unlink pins --> V
     U -- detach our filter --> TE
@@ -170,7 +170,7 @@ Changing it requires a reload.
 
 ## Not yet built
 
-Dashboard page (M7 step 3+), attack demo (M8), benchmarks (M9).
+Dashboard extras (M7 step 4: settings, conntrack summary), attack demo (M8), benchmarks (M9).
 
 ## Defence in layers (measured, milestone 6 step 3)
 

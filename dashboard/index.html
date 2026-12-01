@@ -1,26 +1,450 @@
 <!doctype html>
-<!-- Placeholder (milestone 7, step 2): shows the raw event stream.
-     Step 3 replaces this with the real dashboard. -->
+<!-- XDP firewall dashboard (milestone 7, step 3).
+     Data: Server-Sent Events from dashboard/server.py, one snapshot per poll:
+       {"seq": N, "mono_ns": N, "stats": {...}}  or  {"seq": N, "mono_ns": N, "error": "..."}
+     Rates are computed here: (count2 - count1) / (mono_ns2 - mono_ns1).
+     No external scripts or fonts: works offline. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>XDP firewall</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XDP Firewall Dashboard</title>
 <style>
-  body { font: 14px/1.4 system-ui, sans-serif; margin: 16px; }
-  pre  { background: #f4f4f4; padding: 12px; }
+  :root {
+    color-scheme: light;
+    --page: #f9f9f9; --surface: #ffffff; --border: rgba(11,11,11,0.10);
+    --text: #191919; --text-2: #666666; --grid: #e7e7e7; --axis: #c2c2c2;
+    --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac; --s6: #008a17;
+    --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --page: #0b0b0b; --surface: #191919; --border: rgba(255,255,255,0.10);
+      --text: #efefef; --text-2: #9c9c9c; --grid: #303030; --axis: #474747;
+      --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface: #191919; --border: rgba(255,255,255,0.10);
+    --text: #efefef; --text-2: #9c9c9c; --grid: #303030; --axis: #474747;
+    --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--text);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; padding: 20px 16px 40px; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 4px; }
+  h1 { font-size: 20px; margin: 0; font-weight: 600; }
+  h2 { font-size: 15px; margin: 0; font-weight: 600; }
+  .sub { color: var(--text-2); margin: 0; }
+  .status { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px;
+            border: 1px solid var(--border); border-radius: 999px; background: var(--surface); }
+  .status svg { width: 14px; height: 14px; flex: none; }
+  .note { color: var(--text-2); min-height: 1.45em; margin: 4px 0 12px; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+          padding: 16px; margin-top: 16px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 16px; }
+  .tiles .card { margin-top: 0; }
+  .tile-label { color: var(--text-2); }
+  .tile-value { font-size: 28px; font-weight: 600; line-height: 1.2; }
+  .hero .tile-value { font-size: 48px; }
+  .tile-sub { color: var(--text-2); font-size: 13px; }
+  .card-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 8px 0 4px; padding: 0; list-style: none; }
+  .legend li { display: inline-flex; align-items: center; gap: 6px; }
+  .legend .key { width: 14px; height: 2px; border-radius: 1px; flex: none; }
+  .legend .val { font-variant-numeric: tabular-nums; color: var(--text); font-weight: 600; }
+  .legend .name { color: var(--text-2); }
+  .chart { position: relative; }
+  .chart svg { display: block; width: 100%; height: 252px; overflow: visible; }
+  .chart svg:focus { outline: 2px solid var(--s1); outline-offset: 2px; border-radius: 4px; }
+  .chart text { fill: var(--text-2); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .tip { position: absolute; pointer-events: none; background: var(--surface); color: var(--text);
+         border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13px;
+         box-shadow: 0 4px 16px rgba(0,0,0,0.12); white-space: nowrap; display: none; z-index: 2; }
+  .tip .t { color: var(--text-2); margin-bottom: 4px; }
+  .tip .row { display: flex; align-items: center; gap: 8px; }
+  .tip .key { width: 12px; height: 2px; border-radius: 1px; }
+  .tip b { font-variant-numeric: tabular-nums; min-width: 48px; }
+  .tip span.n { color: var(--text-2); }
+  .empty { color: var(--text-2); }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+  th { color: var(--text-2); font-weight: 500; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  td code { font-size: 13px; }
+  footer { color: var(--text-2); font-size: 13px; margin-top: 16px; }
 </style>
 </head>
 <body>
-<h1>XDP firewall: raw stream</h1>
-<p id="status">connecting…</p>
-<pre id="snap"></pre>
+<main>
+  <header>
+    <h1>XDP firewall</h1>
+    <span class="status" id="status" role="status" aria-live="polite"></span>
+  </header>
+  <p class="sub">Live counters from the XDP program on veth0. Rates are per second; charts show the last 60 s.</p>
+  <p class="note" id="note"></p>
+
+  <section class="tiles" aria-label="Headline figures">
+    <div class="card hero">
+      <div class="tile-label">Dropped per second</div>
+      <div class="tile-value" id="t-drops">–</div>
+      <div class="tile-sub" id="t-drops-sub">&nbsp;</div>
+    </div>
+    <div class="card">
+      <div class="tile-label">TCP packets per second</div>
+      <div class="tile-value" id="t-tcp">–</div>
+    </div>
+    <div class="card">
+      <div class="tile-label">New connections per second</div>
+      <div class="tile-value" id="t-ctnew">–</div>
+    </div>
+    <div class="card">
+      <div class="tile-label">Dropped since load</div>
+      <div class="tile-value" id="t-dropped-total">–</div>
+    </div>
+  </section>
+
+  <section class="card" aria-labelledby="h-drops">
+    <div class="card-head">
+      <h2 id="h-drops">Drops by reason</h2>
+      <span class="sub">packets per second</span>
+    </div>
+    <ul class="legend" id="lg-drops"></ul>
+    <div class="chart" id="c-drops"></div>
+  </section>
+
+  <section class="card" aria-labelledby="h-traffic">
+    <div class="card-head">
+      <h2 id="h-traffic">Traffic by protocol</h2>
+      <span class="sub">packets per second, as classified by the parser</span>
+    </div>
+    <ul class="legend" id="lg-traffic"></ul>
+    <div class="chart" id="c-traffic"></div>
+    <p class="sub" style="font-size:13px;margin-top:6px">Packets dropped by a source rule or as malformed
+      are counted only under drops, so this chart is not the total packet rate.</p>
+  </section>
+
+  <section class="card" aria-labelledby="h-table">
+    <h2 id="h-table">All counters</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Counter</th><th>Meaning</th><th class="num">Total</th><th class="num">Per second</th></tr></thead>
+        <tbody id="tbody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>Source: <code>fw stats --json</code> via <code>dashboard/server.py</code> (Server-Sent Events, <code>/events</code>).</footer>
+</main>
+
 <script>
-  const es = new EventSource("/events");   // reconnects by itself
-  es.onopen = () => { document.getElementById("status").textContent = "connected"; };
-  es.onerror = () => { document.getElementById("status").textContent = "disconnected, retrying…"; };
-  es.onmessage = (e) => {
-    document.getElementById("snap").textContent = JSON.stringify(JSON.parse(e.data), null, 2);
-  };
+"use strict";
+const WINDOW_NS = 60e9;
+
+// Every counter of `fw stats`, in its order, with a plain-English meaning.
+const COUNTERS = [
+  ["non_ipv4", "ARP, IPv6 and other non-IPv4 frames"],
+  ["tcp", "TCP packets with a complete header"],
+  ["udp", "UDP packets with a complete header"],
+  ["icmp", "ICMP packets"],
+  ["other_l4", "Other IPv4 protocols"],
+  ["malformed", "Truncated or bogus headers (dropped)"],
+  ["dropped", "Dropped by a source or port rule"],
+  ["fragment", "Non-first IP fragments (passed)"],
+  ["ct_new", "Connection-tracking entries created"],
+  ["ct_invalid", "TCP not in a connection and not a new SYN (dropped)"],
+  ["ct_expired", "Idle connections removed"],
+  ["ipv6_dropped", "IPv6 frames dropped by the IPv6 policy"],
+  ["ct_adopted", "Mid-stream connections adopted (loose pickup)"],
+  ["syn_limited", "SYNs dropped by the per-source rate limit"],
+  ["halfopen_limited", "SYNs dropped by the per-source half-open cap"],
+];
+
+// Each XDP_DROP increments exactly one of these, so their sum is the drop rate.
+const DROPS = [
+  { label: "SYN rate limit", keys: ["syn_limited"], color: "--s1" },
+  { label: "Half-open cap", keys: ["halfopen_limited"], color: "--s2" },
+  { label: "Not in a connection", keys: ["ct_invalid"], color: "--s3" },
+  { label: "Rule", keys: ["dropped"], color: "--s4" },
+  { label: "IPv6 policy", keys: ["ipv6_dropped"], color: "--s5" },
+  { label: "Malformed", keys: ["malformed"], color: "--s6" },
+];
+const TRAFFIC = [
+  { label: "TCP", keys: ["tcp"], color: "--s1" },
+  { label: "UDP", keys: ["udp"], color: "--s2" },
+  { label: "ICMP", keys: ["icmp"], color: "--s3" },
+  { label: "Other", keys: ["non_ipv4", "other_l4", "fragment"], color: "--s4" },
+];
+const DROP_KEYS = DROPS.flatMap(s => s.keys);
+
+let prev = null;        // last good snapshot {t, stats}
+let history = [];       // {t, rates} or {t, gap: true}
+let lastRates = null;
+let resetNote = "";
+
+// ---------- formatting ----------
+function fmt(v) {
+  if (v == null || !isFinite(v)) return "–";
+  const a = Math.abs(v);
+  if (a >= 1e9) return (v / 1e9).toFixed(a >= 1e10 ? 0 : 1) + "G";
+  if (a >= 1e6) return (v / 1e6).toFixed(a >= 1e7 ? 0 : 1) + "M";
+  if (a >= 1e4) return (v / 1e3).toFixed(a >= 1e5 ? 0 : 1) + "K";
+  if (a >= 10 || v === Math.round(v)) return Math.round(v).toLocaleString("en-US");
+  return v.toFixed(1);
+}
+const full = v => (v == null ? "–" : Math.round(v).toLocaleString("en-US"));
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const sum = (obj, keys) => keys.reduce((s, k) => s + (obj[k] || 0), 0);
+function el(tag, attrs = {}, text) {
+  const ns = ["svg", "path", "line", "circle", "text", "rect", "g"].includes(tag)
+    ? "http://www.w3.org/2000/svg" : null;
+  const e = ns ? document.createElementNS(ns, tag) : document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+// ---------- status ----------
+const ICONS = {
+  good: '<circle cx="7" cy="7" r="5" fill="var(--good)"/>',
+  warning: '<path d="M7 1.5 13 12.5H1Z" fill="var(--warning)"/><path d="M7 5.5v3.2M7 10.3v.2" stroke="#0b0b0b" stroke-width="1.4" stroke-linecap="round"/>',
+  critical: '<circle cx="7" cy="7" r="6" fill="var(--critical)"/><path d="m4.8 4.8 4.4 4.4m0-4.4-4.4 4.4" stroke="#fff" stroke-width="1.4" stroke-linecap="round"/>',
+};
+function setStatus(kind, label) {
+  const s = document.getElementById("status");
+  s.innerHTML = `<svg viewBox="0 0 14 14" aria-hidden="true">${ICONS[kind]}</svg>`;  // static markup only
+  s.append(document.createTextNode(label));
+}
+
+// ---------- data ----------
+function onSnapshot(snap) {
+  const t = Number(snap.mono_ns);
+  if (snap.error) {
+    setStatus("warning", "Firewall not loaded");
+    document.getElementById("note").textContent = "fw: " + snap.error;
+    if (prev) history.push({ t, gap: true });
+    prev = null;
+    lastRates = null;
+    renderAll(null);
+    return;
+  }
+  setStatus("good", "Live");
+  const stats = snap.stats;
+  if (prev) {
+    const dt = (t - prev.t) / 1e9;
+    const reset = dt <= 0 || COUNTERS.some(([k]) => stats[k] < prev.stats[k]);
+    if (reset) {
+      // A counter went down: the firewall was reloaded and the maps start at 0.
+      history.push({ t, gap: true });
+      resetNote = "Counters reset at " + new Date().toLocaleTimeString() + " (firewall reloaded).";
+      lastRates = null;
+    } else {
+      const rates = {};
+      for (const [k] of COUNTERS) rates[k] = (stats[k] - prev.stats[k]) / dt;
+      history.push({ t, rates });
+      lastRates = rates;
+    }
+  }
+  prev = { t, stats };
+  history = history.filter(p => p.t >= t - WINDOW_NS);
+  document.getElementById("note").textContent = resetNote;
+  renderAll(stats);
+}
+
+// ---------- rendering ----------
+function renderTiles(stats) {
+  const r = lastRates;
+  const drops = r ? sum(r, DROP_KEYS) : null;
+  document.getElementById("t-drops").textContent = fmt(drops);
+  let sub = " ";
+  if (r && drops > 0) {
+    const top = DROPS.map(s => [s.label, sum(r, s.keys)]).sort((a, b) => b[1] - a[1])[0];
+    sub = `mostly ${top[0].toLowerCase()} (${Math.round(100 * top[1] / drops)}%)`;
+  }
+  document.getElementById("t-drops-sub").textContent = sub;
+  document.getElementById("t-tcp").textContent = fmt(r && r.tcp);
+  document.getElementById("t-ctnew").textContent = fmt(r && r.ct_new);
+  document.getElementById("t-dropped-total").textContent = stats ? fmt(sum(stats, DROP_KEYS)) : "–";
+}
+
+function renderTable(stats) {
+  const tb = document.getElementById("tbody");
+  tb.replaceChildren(...COUNTERS.map(([k, meaning]) => {
+    const tr = el("tr");
+    const c = el("td"); c.append(el("code", {}, k));
+    tr.append(c, el("td", {}, meaning),
+      el("td", { class: "num" }, stats ? full(stats[k]) : "–"),
+      el("td", { class: "num" }, lastRates ? fmt(lastRates[k]) : "–"));
+    return tr;
+  }));
+}
+
+function renderLegend(id, series) {
+  document.getElementById(id).replaceChildren(...series.map(s => {
+    const li = el("li");
+    const key = el("span", { class: "key" }); key.style.background = `var(${s.color})`;
+    li.append(key, el("span", { class: "val" }, lastRates ? fmt(sum(lastRates, s.keys)) : "–"),
+              el("span", { class: "name" }, s.label));
+    return li;
+  }));
+}
+
+// "Nice" axis maximum and ticks: 1, 2, 2.5 or 5 times a power of ten.
+function niceTicks(max) {
+  if (!(max > 0)) return [0, 1];
+  const raw = max / 4, p = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * p).find(s => s >= raw);
+  const ticks = [];
+  for (let v = 0; v < max + step * 0.999; v += step) ticks.push(v);
+  return ticks;
+}
+
+// One chart = one persistent <svg> (so keyboard focus survives the
+// once-per-second redraw) whose contents are rebuilt on every render.
+const charts = {};
+function makeChart(id, title, series) {
+  const box = document.getElementById(id);
+  const svg = el("svg", { tabindex: "0", role: "img",
+    "aria-label": `${title}, last 60 seconds. Arrow keys move the readout; values are also in the table below.` });
+  const tip = el("div", { class: "tip" });
+  box.replaceChildren(svg, tip);
+  const c = { box, svg, tip, series, data: [], idx: -1, pointerX: null, fromEnd: null };
+  svg.addEventListener("pointermove", e => { c.pointerX = e.clientX; c.fromEnd = null; showNearest(c); });
+  svg.addEventListener("pointerleave", () => { c.pointerX = null; hide(c); });
+  svg.addEventListener("focus", () => { c.fromEnd = 0; show(c, c.data.length - 1); });
+  svg.addEventListener("blur", () => { c.fromEnd = null; hide(c); });
+  svg.addEventListener("keydown", e => {
+    if (!c.data.length) return;
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      const i = (c.idx < 0 ? c.data.length - 1 : c.idx) + (e.key === "ArrowLeft" ? -1 : 1);
+      show(c, i);
+      c.fromEnd = c.data.length - 1 - c.idx;   // stays on the same snapshot as new ones arrive
+      e.preventDefault();
+    } else if (e.key === "Escape") { c.fromEnd = null; hide(c); }
+  });
+  charts[id] = c;
+  return c;
+}
+
+function hide(c) { c.idx = -1; c.hover && c.hover.replaceChildren(); c.tip.style.display = "none"; }
+
+function showNearest(c) {
+  if (!c.data.length || c.pointerX == null) return;
+  const r = c.svg.getBoundingClientRect();
+  const sx = (c.pointerX - r.left) * (c.W / r.width);
+  let best = 0;
+  c.data.forEach((p, i) => { if (Math.abs(c.x(p.t) - sx) < Math.abs(c.x(c.data[best].t) - sx)) best = i; });
+  show(c, best);
+}
+
+function show(c, i) {
+  if (!c.data.length) return hide(c);
+  c.idx = Math.max(0, Math.min(c.data.length - 1, i));
+  const p = c.data[c.idx], px = c.x(p.t);
+  c.hover.replaceChildren(el("line", { x1: px, x2: px, y1: c.M.t, y2: c.M.t + c.ph,
+    stroke: "var(--axis)", "stroke-width": 1 }));
+  for (const s of c.series) c.hover.append(el("circle", { cx: px, cy: c.y(sum(p.rates, s.keys)), r: 4,
+    fill: `var(${s.color})`, stroke: "var(--surface)", "stroke-width": 2 }));
+  const rows = c.series.map(s => {
+    const row = el("div", { class: "row" });
+    const k = el("span", { class: "key" }); k.style.background = `var(${s.color})`;
+    row.append(k, el("b", {}, fmt(sum(p.rates, s.keys))), el("span", { class: "n" }, s.label));
+    return row;
+  });
+  const ago = (c.tEnd - p.t) / 1e9;
+  c.tip.replaceChildren(el("div", { class: "t" }, ago < 0.5 ? "now" : `${ago.toFixed(0)} s ago`), ...rows);
+  c.tip.style.display = "block";
+  const scale = c.box.clientWidth / c.W, left = px * scale, tw = c.tip.offsetWidth;
+  c.tip.style.left = (left + 12 + tw > c.box.clientWidth ? left - 12 - tw : left + 12) + "px";
+  c.tip.style.top = (c.M.t * scale) + "px";
+}
+
+function renderChart(c) {
+  const { svg, series } = c;
+  const W = Math.max(c.box.clientWidth, 280), H = 252;
+  const M = { l: 52, r: 12, t: 8, b: 24 };
+  const pw = W - M.l - M.r, ph = H - M.t - M.b;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.replaceChildren();
+
+  const pts = history;
+  const tEnd = pts.length ? pts[pts.length - 1].t : 0;
+  const x = t => M.l + pw * (1 - (tEnd - t) / WINDOW_NS);
+  let max = 0;
+  for (const p of pts) if (!p.gap) for (const s of series) max = Math.max(max, sum(p.rates, s.keys));
+  const ticks = niceTicks(max);
+  const yMax = ticks[ticks.length - 1];
+  const y = v => M.t + ph * (1 - v / yMax);
+  Object.assign(c, { W, M, ph, x, y, tEnd, data: pts.filter(p => !p.gap) });
+
+  for (const v of ticks) {
+    svg.append(el("line", { x1: M.l, x2: W - M.r, y1: y(v), y2: y(v),
+      stroke: v === 0 ? "var(--axis)" : "var(--grid)", "stroke-width": 1 }));
+    svg.append(el("text", { x: M.l - 8, y: y(v) + 4, "text-anchor": "end" }, fmt(v)));
+  }
+  for (const sec of [60, 45, 30, 15, 0]) {
+    svg.append(el("text", { x: M.l + pw * (1 - sec / 60), y: H - 6,
+      "text-anchor": sec === 60 ? "start" : sec === 0 ? "end" : "middle" }, sec ? `−${sec} s` : "now"));
+  }
+  c.hover = el("g", { "pointer-events": "none" });
+  if (!c.data.length) {
+    svg.append(el("text", { x: M.l + pw / 2, y: M.t + ph / 2, "text-anchor": "middle" },
+      prev ? "Collecting… (a rate needs two snapshots)" : "No data"));
+    svg.append(c.hover);
+    return hide(c);
+  }
+  for (const s of series) {
+    let d = "", pen = false;
+    for (const p of pts) {
+      if (p.gap) { pen = false; continue; }   // break the line at resets / outages
+      d += `${pen ? "L" : "M"}${x(p.t).toFixed(1)},${y(sum(p.rates, s.keys)).toFixed(1)}`;
+      pen = true;
+    }
+    svg.append(el("path", { d, fill: "none", stroke: `var(${s.color})`, "stroke-width": 2,
+      "stroke-linejoin": "round", "stroke-linecap": "round" }));
+  }
+  const last = pts[pts.length - 1];
+  if (!last.gap) for (const s of series) {
+    svg.append(el("circle", { cx: x(last.t), cy: y(sum(last.rates, s.keys)), r: 4,
+      fill: `var(${s.color})`, stroke: "var(--surface)", "stroke-width": 2 }));
+  }
+  svg.append(c.hover);
+  // Keep the readout across the redraw: under the pointer, or on the same
+  // snapshot for keyboard users.
+  if (c.pointerX != null) showNearest(c);
+  else if (c.fromEnd != null) show(c, c.data.length - 1 - c.fromEnd);
+  else hide(c);
+}
+
+let lastStats = null;
+function renderAll(stats) {
+  lastStats = stats;
+  renderTiles(stats);
+  renderLegend("lg-drops", DROPS);
+  renderLegend("lg-traffic", TRAFFIC);
+  renderChart(charts["c-drops"]);
+  renderChart(charts["c-traffic"]);
+  renderTable(stats);
+}
+window.addEventListener("resize", () => renderAll(lastStats));
+
+// ---------- connection ----------
+makeChart("c-drops", "Drops by reason", DROPS);
+makeChart("c-traffic", "Traffic by protocol", TRAFFIC);
+setStatus("warning", "Connecting…");
+renderAll(null);
+const es = new EventSource("/events");   // reconnects by itself
+es.onmessage = e => onSnapshot(JSON.parse(e.data));
+es.onerror = () => {
+  setStatus("critical", "Disconnected from dashboard server, retrying…");
+  if (prev) history.push({ t: prev.t + 1, gap: true });
+  prev = null;
+  lastRates = null;
+};
 </script>
 </body>
 </html>
