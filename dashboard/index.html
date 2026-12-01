@@ -190,9 +190,10 @@ let resetNote = "";
 function fmt(v) {
   if (v == null || !isFinite(v)) return "–";
   const a = Math.abs(v);
-  if (a >= 1e9) return (v / 1e9).toFixed(a >= 1e10 ? 0 : 1) + "G";
-  if (a >= 1e6) return (v / 1e6).toFixed(a >= 1e7 ? 0 : 1) + "M";
-  if (a >= 1e4) return (v / 1e3).toFixed(a >= 1e5 ? 0 : 1) + "K";
+  const short = (x, d, unit) => x.toFixed(d).replace(/\.0$/, "") + unit;   // 25.0K -> 25K
+  if (a >= 1e9) return short(v / 1e9, a >= 1e10 ? 0 : 1, "G");
+  if (a >= 1e6) return short(v / 1e6, a >= 1e7 ? 0 : 1, "M");
+  if (a >= 1e4) return short(v / 1e3, a >= 1e5 ? 0 : 1, "K");
   if (a >= 10 || v === Math.round(v)) return Math.round(v).toLocaleString("en-US");
   return v.toFixed(1);
 }
@@ -263,7 +264,7 @@ function renderTiles(stats) {
   let sub = " ";
   if (r && drops > 0) {
     const top = DROPS.map(s => [s.label, sum(r, s.keys)]).sort((a, b) => b[1] - a[1])[0];
-    sub = `mostly ${top[0].toLowerCase()} (${Math.round(100 * top[1] / drops)}%)`;
+    sub = `main reason: ${top[0]} (${Math.round(100 * top[1] / drops)}%)`;
   }
   document.getElementById("t-drops-sub").textContent = sub;
   document.getElementById("t-tcp").textContent = fmt(r && r.tcp);
@@ -287,17 +288,20 @@ function renderLegend(id, series) {
   document.getElementById(id).replaceChildren(...series.map(s => {
     const li = el("li");
     const key = el("span", { class: "key" }); key.style.background = `var(${s.color})`;
-    li.append(key, el("span", { class: "val" }, lastRates ? fmt(sum(lastRates, s.keys)) : "–"),
-              el("span", { class: "name" }, s.label));
+    li.append(key);
+    if (lastRates) li.append(el("span", { class: "val" }, fmt(sum(lastRates, s.keys))));
+    li.append(el("span", { class: "name" }, s.label));
     return li;
   }));
 }
 
 // "Nice" axis maximum and ticks: 1, 2, 2.5 or 5 times a power of ten.
+// Below 1 only 1, 2, 5 (0.25 would need two decimals; fmt shows one).
 function niceTicks(max) {
   if (!(max > 0)) return [0, 1];
   const raw = max / 4, p = Math.pow(10, Math.floor(Math.log10(raw)));
-  const step = [1, 2, 2.5, 5, 10].map(m => m * p).find(s => s >= raw);
+  const mults = p < 1 ? [1, 2, 5, 10] : [1, 2, 2.5, 5, 10];
+  const step = mults.map(m => m * p).find(s => s >= raw);
   const ticks = [];
   for (let v = 0; v < max + step * 0.999; v += step) ticks.push(v);
   return ticks;

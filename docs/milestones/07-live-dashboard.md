@@ -604,6 +604,15 @@ status-icon SVG written in the page itself.
   later cover earlier ones, so Malformed (drawn last) appeared to be the only
   line. Series are now painted in reverse, so slot 1 (SYN rate limit / TCP)
   is on top.
+- **Axis labels lied for small values** (second screenshot): ticks at
+  0.25 / 0.75 were printed as "0.3" / "0.8", because `fmt()` shows one
+  decimal. Below 1 the tick steps are now only 1, 2 or 5 × a power of ten,
+  which one decimal always shows exactly. Lesson: a label must match the
+  position it marks; test the formatter on the tick values it will get.
+- **Legend showed "— –"** (colour key + "–" placeholder) when there was no
+  value; the value is now omitted instead. Also "syn rate limit" (a
+  lowercased label) became "main reason: SYN rate limit", and "25.0K"
+  became "25K".
 - **"All zeros" is not a bug:** with the firewall loaded and no traffic on
   veth0, every counter is 0. Generate traffic from the netns, e.g.
   `sudo ip netns exec test ping -i 0.2 10.0.0.1` and
