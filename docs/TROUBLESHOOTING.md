@@ -407,6 +407,35 @@ completed their handshake.
 - **`port 9000 already in use`:** a leftover listener; `sudo ss -ltnp
   'sport = :9000'` shows who.
 
+### 6.12 Dashboard problems
+Start with `curl -s localhost:8080/api/stats`: it shows exactly what the
+page receives.
+
+- **Every number is 0, status "Live":** the firewall is loaded but nothing
+  is sending to veth0 (after 10 s the page says so). Generate traffic:
+  `sudo demo/traffic.sh`.
+- **"Firewall not loaded"** with `fw: cannot open /sys/fs/bpf/xdp_fw/stats`:
+  nothing is attached (`sudo ./fw load veth0`). `demo/syn_flood.sh` and
+  `tests/run.sh` both unload the firewall when they finish.
+- **"Disconnected from dashboard server, retrying…":** `dashboard/server.py`
+  isn't running (stopped, or the terminal closed). Start it again; the page
+  reconnects by itself.
+- **Gaps in the chart lines, "Counters reset at …":** the firewall was
+  reloaded (counters restart at 0). Expected while `tests/run.sh` or
+  `demo/syn_flood.sh` runs; `demo/traffic.sh` never reloads.
+- **Server exits with `OSError: [Errno 98] Address already in use`:**
+  another server already listens on 8080 (`ss -ltnp 'sport = :8080'`); stop it
+  or use `--port`.
+- **`run as root (fw reads BPF maps)`:** start it with `sudo`.
+- **Browser on Windows can't open `http://localhost:8080/`:** WSL2 forwards
+  localhost by default; if it's disabled (`localhostForwarding=false` in
+  `.wslconfig`) open `http://<WSL IP>:8080/` won't work either, because the
+  server binds 127.0.0.1 only on purpose. Re-enable forwarding.
+- **"Settings and rules" or "Connection tracking" shows `fw list: …` /
+  `fw ct: …`:** that one `fw` call failed (the counters still work); the
+  message is fw's own stderr. Usually a stale `./fw` built before step 4:
+  run `make`.
+
 ## 7. CLI (`fw`) errors
 
 | Output | Exit code | Meaning |
