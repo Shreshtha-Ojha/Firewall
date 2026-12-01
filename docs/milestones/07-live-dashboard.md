@@ -15,10 +15,12 @@
   loaded"). Done (`tests/run.sh` section 20; full suite 143/143).
 - **Step 4a: settings and rules (`fw list --json`) on the page**, plus
   `demo/traffic.sh` and a no-traffic hint: done 2026-12-01 (`tests/run.sh`
-  section 21; full suite 148/148; page checked live with traffic.sh).
+  section 21; full suite all passed: 147 checks, first recorded here as
+  "148/148" from a miscount, corrected 2026-12-01; page checked live with
+  traffic.sh).
 - **Step 4b: connection-tracking summary (`fw ct --json`) on the page**:
-  written 2026-12-01; aggregation checked against a Python reference on 200
-  random tables; `tests/run.sh` (section 22) not yet run.
+  done 2026-12-01; aggregation checked against a Python reference on 200
+  random tables (`tests/run.sh` section 22; full suite 151/151).
 
 The plan for steps 2–4 may change as we build.
 

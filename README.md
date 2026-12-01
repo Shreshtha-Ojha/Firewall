@@ -16,7 +16,7 @@ iptables and nftables.
 | 5 | Connection tracking | Done (both directions, TCP state machine, enforcement, per-state timeouts) |
 | 5.5 | Hardening: debug flag, IPv6 policy, loose pickup, automated tests | Done |
 | 6 | SYN-flood mitigation + rate limiting | Done (per-source SYN rate limit, half-open cap, flood demo with measurements) |
-| 7 | Live web dashboard | Steps 1–4a done (`fw stats/list --json`, server, page, settings); step 4b (conntrack summary) written |
+| 7 | Live web dashboard | Steps 1–4a done (`fw stats/list --json`, server, page, settings); step 4b done (conntrack summary) |
 | 8 | Attack demo | — |
 | 9 | Benchmarks vs iptables/nftables | — |
 | 10 | Report, diagrams, demo video | — |
@@ -86,7 +86,7 @@ sudo ./fw ct --json   # summary: totals by state, top 5 initiators with half-ope
 
 ```bash
 make                  # as your user
-sudo tests/run.sh     # ~30 s, ~148 checks: recreates the network, sends known packets, checks counters
+sudo tests/run.sh     # ~30 s, ~151 checks: recreates the network, sends known packets, checks counters
 ```
 Exit code 0 = everything passed. On failure it prints which counters moved
 instead; see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
