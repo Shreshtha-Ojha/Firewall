@@ -597,8 +597,10 @@ status-icon SVG written in the page itself.
 - Focus loss on every redraw (see the walkthrough); found while reviewing
   the keyboard path, before the first run.
 - Couldn't screenshot the page in WSL: the bundled headless Chrome needs
-  `libnss3` and friends, which aren't installed. The visual check was done in
-  the Windows browser against a fake `fw` that simulates a periodic flood.
+  `libnss3` and friends, which aren't installed. The visual check is done
+  in the Windows browser instead, first against a fake `fw` that simulates a
+  periodic flood, then against the real firewall (pending at the time of
+  writing).
 
 ### How to test it
 
