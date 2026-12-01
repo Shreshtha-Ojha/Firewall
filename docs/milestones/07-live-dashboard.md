@@ -9,8 +9,10 @@
   full suite 142/142).
 - **Step 3: the dashboard page (`dashboard/index.html`)**: status, headline
   figures, drops-by-reason and traffic charts (last 60 s), full counter
-  table. Written 2026-12-01; checked against simulated data; real-firewall
-  run and `tests/run.sh` not yet done.
+  table. Written 2026-12-01; checked in the browser against simulated data
+  and the real firewall (hping3 flood: ~350K SYN/s shown as dropped by the
+  SYN rate limit; reloads shown as gaps; unload shown as "Firewall not
+  loaded"). Full `tests/run.sh` result not yet recorded.
 - Step 4: more data: settings and a conntrack summary (connections by state,
   top sources) as JSON. Planned.
 
@@ -622,8 +624,10 @@ status-icon SVG written in the page itself.
 - Couldn't screenshot the page in WSL: the bundled headless Chrome needs
   `libnss3` and friends, which aren't installed. The visual check is done
   in the Windows browser instead, first against a fake `fw` that simulates a
-  periodic flood, then against the real firewall (pending at the time of
-  writing).
+  periodic flood, then against the real firewall: during an
+  `hping3 --flood` the SYN-rate-limit line reached ~350K drops/s; the
+  firewall reloads made by `tests/run.sh` appeared as gaps in the lines, and
+  its final unload as "Firewall not loaded" with fw's error message.
 
 ### How to test it
 
