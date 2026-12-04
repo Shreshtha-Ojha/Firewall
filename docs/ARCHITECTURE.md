@@ -170,7 +170,21 @@ Changing it requires a reload.
 
 ## Not yet built
 
-Attack demo (M8), benchmarks (M9).
+Benchmark results (M9; the tool, `bench/compare.sh`, exists), report and video
+(M10).
+
+## Demo and benchmark tools
+
+Neither is part of the firewall; both drive it only through `fw`.
+
+```
+demo/record.sh --> setup_net.sh, fw load, dashboard/server.py
+               \-> demo/attack_demo.sh --> hping3 + legit_live.py (netns test)
+
+bench/compare.sh --> one of: nothing | iptables | nft | fw load
+                 --> hping3 + iperf3 + legit_client.py (netns test)
+                 --> bench/out/*.jsonl --> bench/report.py --> tables
+```
 
 ## Defence in layers (measured, milestone 6 step 3)
 

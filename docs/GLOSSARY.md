@@ -82,6 +82,10 @@ one until the poller stores a new snapshot.
 apart (about 1 in 12 men; red-green is most common). Chart colours are
 checked by simulating it, and identity never relies on colour alone.
 
+**connlimit** — An iptables match that counts a source's current connections
+(nftables: `ct count`). Used in the benchmark as the counterpart of this
+firewall's half-open cap.
+
 **Conntrack (connection tracking)** — Remembering the state of each network
 connection so later packets can be judged by the connection they belong to.
 (Milestone 5.)
@@ -147,6 +151,9 @@ load-time setting.
 **Half-open connection** — A TCP connection whose handshake started (SYN
 seen) but never completed. SYN floods create huge numbers of them.
 
+**hashlimit** — An iptables match that keeps one rate limit per source address
+(or other key). Counterpart of this firewall's per-source SYN rate limit.
+
 **Hero figure** — The single most important number on a dashboard, shown
 large (here: drops per second).
 
@@ -177,6 +184,9 @@ handles ingress.
 
 **Internet checksum** — The 16-bit one's-complement sum used by IPv4, TCP
 and UDP headers to detect corruption (RFC 1071).
+
+**iptables** — The classic Linux firewall tool. Rules form lists walked from the
+top. Today usually a front end that stores its rules in nftables.
 
 **IPv6** — The successor to IPv4: 128-bit addresses (`fd00::1`), a fixed
 40-byte base header and optional extension headers chained before TCP/UDP.
@@ -256,6 +266,9 @@ own interfaces and routes. Used to simulate a second machine.
 **Netlink** — Linux's socket-based interface for configuring networking;
 used by `ip` and `bpf_xdp_attach` to attach XDP programs.
 
+**nftables** — The successor of iptables (command `nft`), with built-in sets and
+maps, so one rule can match thousands of addresses with one lookup.
+
 **Normalised key** — A flow key built so both directions of a connection
 produce identical bytes (e.g. smaller endpoint always first).
 
@@ -288,6 +301,9 @@ that decides how packets are queued and scheduled.
 
 **Rate limiting** — Capping how many events (packets, SYNs, requests) are
 allowed per unit of time, usually per source.
+
+**raw table** — The iptables table processed before connection tracking; the
+cheapest place in iptables to drop a packet.
 
 **RCU (Read-Copy-Update)** — Kernel synchronisation scheme where updates
 publish a new copy and free the old one only after current readers finish, so

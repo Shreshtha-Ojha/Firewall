@@ -3,3 +3,4 @@
 fw
 __pycache__/
 *.pyc
+bench/out/

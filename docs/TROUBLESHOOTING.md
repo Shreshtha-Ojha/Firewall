@@ -437,6 +437,24 @@ page receives.
   message is fw's own stderr. Usually a stale `./fw` built before step 4:
   run `make`.
 
+### 6.13 Benchmark (`bench/compare.sh`) problems
+
+- **`404 Not Found` while installing nftables or iptables:** the package lists
+  are outdated. Run `sudo apt update`, then install again.
+- **`iptables-restore: ... Message too long`:** the netlink buffer is too small
+  for 1000 rules; it happens without real root (e.g. in a user namespace).
+  Run with `sudo`.
+- **`note: this machine already has netfilter rules`:** for example Docker's.
+  The run works, but `none` isn't a bare system; say so next to the results.
+- **`an XDP program is already attached`:** `sudo ./fw unload veth0`.
+- **Attack rates differ a lot between runs:** expected, attacker and server
+  share the CPUs. Compare ns/packet, and close other programs.
+
+### 6.14 `demo/record.sh`: `port 8080 in use`
+
+A dashboard server is already running. Stop it (Ctrl-C in its terminal); the
+script starts its own.
+
 ## 7. CLI (`fw`) errors
 
 | Output | Exit code | Meaning |

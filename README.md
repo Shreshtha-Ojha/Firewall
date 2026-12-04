@@ -17,8 +17,8 @@ iptables and nftables.
 | 5.5 | Hardening: debug flag, IPv6 policy, loose pickup, automated tests | Done |
 | 6 | SYN-flood mitigation + rate limiting | Done (per-source SYN rate limit, half-open cap, flood demo with measurements) |
 | 7 | Live web dashboard | Done (`fw stats/list/ct --json`, SSE server, page with drops, traffic, conntrack, settings) |
-| 8 | Attack demo | Step 1 written (`demo/attack_demo.sh`) |
-| 9 | Benchmarks vs iptables/nftables | — |
+| 8 | Attack demo | Demo verified; recording setup (`demo/record.sh`) written, first real run pending |
+| 9 | Benchmarks vs iptables/nftables | Tool written (`bench/compare.sh`); results pending |
 | 10 | Report, diagrams, demo video | — |
 
 ### Known weak points (all fixed in milestone 5.5, 2026-11-29)
@@ -116,7 +116,9 @@ Baseline → SYN flood with the firewall's limits off (the real user is
 locked out) → limits on (flood dropped in XDP, user back) → flood from 8
 spoofed sources (locked out again) → Linux SYN cookies as the backstop.
 A status line per second shows the real user's connects; everything it
-changes is restored on exit. Details: [milestone 8](docs/milestones/08-attack-demo.md).
+changes is restored on exit. To record or present it, `sudo demo/record.sh`
+sets everything up in one command ([what to say](docs/DEMO_SCRIPT.md)).
+Details: [milestone 8](docs/milestones/08-attack-demo.md).
 
 ## SYN-flood demo
 
@@ -127,6 +129,18 @@ sudo demo/syn_flood.sh                   # with Linux SYN cookies (default)
 Floods 10.0.0.1:9000 with `hping3 --flood` from spoofed sources while a
 legitimate client keeps connecting; compares no firewall, firewall, and
 firewall vs 8 spoofed sources. See [results](#results).
+
+## Benchmark
+
+```bash
+sudo apt update && sudo apt install iperf3 iptables nftables conntrack hping3
+sudo ./setup_net.sh
+sudo bench/compare.sh --duration 5 --reps 1   # quick check
+sudo bench/compare.sh                         # full run
+```
+Runs the same traffic (no attack, UDP floods, SYN floods) against no firewall,
+iptables, nftables and this firewall, all with the same policy, and prints
+medians. Method and limits: [milestone 9](docs/milestones/09-benchmarks.md).
 
 ## Documentation
 
@@ -142,7 +156,9 @@ firewall vs 8 spoofed sources. See [results](#results).
   [5.5](docs/milestones/05.5-hardening.md) ·
   [6](docs/milestones/06-syn-flood-and-rate-limiting.md) ·
   [7](docs/milestones/07-live-dashboard.md) ·
-  [8](docs/milestones/08-attack-demo.md)
+  [8](docs/milestones/08-attack-demo.md) ·
+  [9](docs/milestones/09-benchmarks.md)
+- [Demo script](docs/DEMO_SCRIPT.md): what to do and say when presenting
 
 ## Results
 
