@@ -2,8 +2,8 @@
 
 **Status:** in progress.
 - **Step 1: the benchmark tool** (`bench/compare.sh`, `bench/report.py`):
-  written 2026-12-04. The `none`, `iptables` and `nft` modes have been run end
-  to end in a sandbox. The `xdp` mode needs real root and hasn't been run yet.
+  done 2026-12-04. A quick check (5 s, 1 repetition) ran all 28 combinations
+  and passed the validity checks below.
 - Step 2 (next): the full run on WSL2, results recorded here.
 - Step 3: final numbers on native Linux.
 
@@ -149,6 +149,9 @@ per packet, but only when the attack is nearly the only traffic.
   runs. Compare ns/packet and user success, not raw attack rates.
 - **The connection caps are not identical:** `connlimit` and `ct count` count
   all of a source's connections, this firewall only half-open ones.
+- **WSL2's clock may itself run a few percent fast** (it needs those steps back
+  to match Windows). Absolute rates would be off by that much, equally for all
+  modes; comparisons between modes are not affected.
 - **veth is not a network card:** no hardware queues or interrupts.
 
 ### Problems hit
@@ -162,6 +165,14 @@ per packet, but only when the attack is nearly the only traffic.
   sandbox test used 300 rules instead.
 - **`404 Not Found` when installing nftables:** outdated package lists; run
   `sudo apt update` first.
+
+- **Some 5 s runs were recorded as 3.6 s.** The script timed runs with `date`,
+  the wall clock. WSL2 synchronises that clock with Windows by *stepping* it;
+  measured here: three steps of about −1.4 s in 100 s. A step inside a run made
+  its rates and softirq % about 1.4 times too high (one nft run showed 710 kpps
+  instead of about 496). ns/packet was unaffected, because the duration cancels
+  out. The script now uses `/proc/uptime`, which only moves forward. The quick
+  check has this error, so its numbers aren't used as results.
 
 ### How to test it
 

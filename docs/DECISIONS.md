@@ -83,3 +83,4 @@
 | 2026-12-04 | Benchmark rivals get their best normal setup: blocklist and SYN limit in `raw` (before conntrack), nft blocklist as a set, iptables as plain rules | A comparison against a slow configuration proves nothing; remaining differences are listed in milestone 9 |
 | 2026-12-04 | CPU cost per packet is measured only in scenarios without the user's download | Softirq time can't be split between attack and download traffic |
 | 2026-12-04 | Benchmark removes its netfilter connections and empty iptables tables after each run | Otherwise one run changes the next one's result |
+| 2026-12-04 | Benchmark timing uses `/proc/uptime`, not `date` | WSL2 steps the wall clock back ~1.4 s every ~32 s, which corrupted short runs |

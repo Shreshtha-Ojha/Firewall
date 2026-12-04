@@ -245,6 +245,9 @@ mode_down() {   # mode_down MODE : remove its state; safe when nothing is loaded
 # ---------------------------------------------------------------------------
 # Measurements
 # ---------------------------------------------------------------------------
+# Seconds since boot. Not `date`: WSL2 steps the wall clock (by more than a
+# second, every half minute on our machine), which corrupts short intervals.
+now() { cut -d' ' -f1 /proc/uptime; }
 # /proc/stat "cpu" line: user nice system idle iowait irq softirq ...
 cpu_jiffies() { awk '$1 == "cpu" { print $8, $2 + $3 + $4 + $7 + $8 }' /proc/stat; }
 nst() { nstat -saz "$1" | awk -v k="$1" '$1 == k { print $2 }'; }
@@ -318,7 +321,7 @@ run_one() {
 
     local in0 out0 dr0 cpu0 t0
     in0=$(nst IpInReceives) out0=$(nst IpOutRequests) dr0=$(fw_dropped)
-    cpu0=$(cpu_jiffies) t0=$(date +%s.%N)
+    cpu0=$(cpu_jiffies) t0=$(now)
 
     ( while :; do ss -Hnt state syn-recv "sport = :$TCP_PORT" | wc -l; sleep 0.2; done ) \
         >"$TMP/synrecv" & local smp=$!
@@ -339,7 +342,7 @@ run_one() {
 
     local in1 out1 dr1 cpu1 t1
     in1=$(nst IpInReceives) out1=$(nst IpOutRequests) dr1=$(fw_dropped)
-    cpu1=$(cpu_jiffies) t1=$(date +%s.%N)
+    cpu1=$(cpu_jiffies) t1=$(now)
     kill "$smp" 2>/dev/null; wait "$smp" 2>/dev/null
     stop_all
     mode_down "$MODE"
