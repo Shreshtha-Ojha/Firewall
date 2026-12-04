@@ -166,7 +166,7 @@ per packet, but only when the attack is nearly the only traffic.
 ### How to test it
 
 ```bash
-sudo apt update && sudo apt install iperf3 iptables nftables conntrack hping3
+sudo apt update; sudo apt install iperf3 iptables nftables conntrack hping3
 make
 sudo ./setup_net.sh
 sudo bench/compare.sh --duration 5 --reps 1      # quick check

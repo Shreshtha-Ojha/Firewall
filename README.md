@@ -133,7 +133,7 @@ firewall vs 8 spoofed sources. See [results](#results).
 ## Benchmark
 
 ```bash
-sudo apt update && sudo apt install iperf3 iptables nftables conntrack hping3
+sudo apt update; sudo apt install iperf3 iptables nftables conntrack hping3
 sudo ./setup_net.sh
 sudo bench/compare.sh --duration 5 --reps 1   # quick check
 sudo bench/compare.sh                         # full run

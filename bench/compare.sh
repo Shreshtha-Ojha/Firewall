@@ -88,7 +88,7 @@ for m in "${MODE_LIST[@]}"; do
     esac
     for t in "${need[@]}"; do
         command -v "$t" >/dev/null ||
-            die "mode $m needs $t (sudo apt update && sudo apt install iptables nftables conntrack)"
+            die "mode $m needs $t (sudo apt update; sudo apt install iptables nftables conntrack)"
     done
 done
 for s in "${SCEN_LIST[@]}"; do

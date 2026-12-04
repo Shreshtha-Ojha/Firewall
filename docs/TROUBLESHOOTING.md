@@ -441,6 +441,11 @@ page receives.
 
 - **`404 Not Found` while installing nftables or iptables:** the package lists
   are outdated. Run `sudo apt update`, then install again.
+- **`apt update` ends with `The repository ... no longer has a Release file`:**
+  one third-party package source is gone. The other lists are still refreshed,
+  but `apt update` reports failure, so in `apt update && apt install ...` the
+  install never runs. Run the `apt install` on its own. To silence the error,
+  disable that source's file in `/etc/apt/sources.list.d/`.
 - **`iptables-restore: ... Message too long`:** the netlink buffer is too small
   for 1000 rules; it happens without real root (e.g. in a user namespace).
   Run with `sudo`.
