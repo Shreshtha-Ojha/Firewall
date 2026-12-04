@@ -170,7 +170,7 @@ Changing it requires a reload.
 
 ## Not yet built
 
-Benchmark results (M9; the tool, `bench/compare.sh`, exists), report and video
+Native-Linux benchmark numbers (M9; WSL2 results are done), report and video
 (M10).
 
 ## Demo and benchmark tools

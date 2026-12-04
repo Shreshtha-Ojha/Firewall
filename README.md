@@ -18,7 +18,7 @@ iptables and nftables.
 | 6 | SYN-flood mitigation + rate limiting | Done (per-source SYN rate limit, half-open cap, flood demo with measurements) |
 | 7 | Live web dashboard | Done (`fw stats/list/ct --json`, SSE server, page with drops, traffic, conntrack, settings) |
 | 8 | Attack demo | Done (5-phase demo, one-command recording setup, talk track) |
-| 9 | Benchmarks vs iptables/nftables | Tool written (`bench/compare.sh`); results pending |
+| 9 | Benchmarks vs iptables/nftables | WSL2 results done ([summary](#results)); native Linux numbers open |
 | 10 | Report, diagrams, demo video | — |
 
 ### Known weak points (all fixed in milestone 5.5, 2026-11-29)
@@ -173,4 +173,18 @@ medians. Method and limits: [milestone 9](docs/milestones/09-benchmarks.md).
 With SYN cookies on, the legit client gets 100 % in all three; the firewall
 roughly halves softirq CPU per flood packet. Details and caveats:
 [milestone 6, step 3](docs/milestones/06-syn-flood-and-rate-limiting.md#step-3-flood-demo-and-measurements).
-Throughput benchmarks vs iptables/nftables: milestone 9.
+
+**Against iptables and nftables (milestone 9, WSL2, generic XDP, median of 3 runs):**
+
+| | No firewall | iptables | nftables | **XDP** |
+|---|---:|---:|---:|---:|
+| CPU time per dropped packet, 1 blocked address | 1166 ns* | 627 ns | 479 ns | **405 ns** |
+| same, 1000 blocked addresses | 1398 ns* | 6916 ns | 637 ns | **341 ns** |
+| Softirq CPU, SYN flood from 8 sources (100% = 1 CPU) | 398% | 227% | 209% | **168%** |
+| User connects, SYN flood, SYN cookies off | 0% | 100% | 100% | 100% |
+
+\* not dropped: delivered to the UDP service.
+
+All three protect equally well; XDP does it with less CPU. With one blocked
+address, XDP and nftables are too close to call. Ranges, method and limits:
+[milestone 9](docs/milestones/09-benchmarks.md).

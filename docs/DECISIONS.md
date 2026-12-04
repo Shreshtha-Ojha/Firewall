@@ -84,3 +84,4 @@
 | 2026-12-04 | CPU cost per packet is measured only in scenarios without the user's download | Softirq time can't be split between attack and download traffic |
 | 2026-12-04 | Benchmark removes its netfilter connections and empty iptables tables after each run | Otherwise one run changes the next one's result |
 | 2026-12-04 | Benchmark timing uses `/proc/uptime`, not `date` | WSL2 steps the wall clock back ~1.4 s every ~32 s, which corrupted short runs |
+| 2026-12-04 | Benchmark results quote the range of runs next to the median, and claims are limited to differences whose ranges don't overlap | Three runs on a laptop CPU vary a lot; the XDP vs nftables gap with one rule isn't settled by this data |

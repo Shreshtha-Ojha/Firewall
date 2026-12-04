@@ -32,8 +32,10 @@ def summarise(rows):
     bps = med(rows, "iperf_bps")
     # Softirq time per attack packet only means something when the attack is
     # (almost) the only traffic, i.e. in scenarios without the download.
-    sent, soft = med(rows, "attack_sent"), med(rows, "softirq_pct")
-    ns = soft / 100 * secs * 1e9 / sent if sent and bps is None else None
+    # Computed per run, then the median: a ratio of medians can mix two runs.
+    per_run = [r["softirq_pct"] / 100 * r["secs"] * 1e9 / r["attack_sent"]
+               for r in rows if r["attack_sent"]]
+    ns = statistics.median(per_run) if per_run and bps is None else None
     return {
         "n": len(rows),
         "ns_pkt": ns,
