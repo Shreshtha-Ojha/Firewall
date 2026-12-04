@@ -1,13 +1,14 @@
 # Milestone 8: attack demo
 
-**Status:** in progress.
+**Status:** complete except for confirming step 3 on the real setup.
 - **Step 1: scripted, captioned demo (`demo/attack_demo.sh`)**: done
   2026-12-01 (first run below).
 - **Step 2: first run, and a firewall bug it exposed**: the half-open cap
   didn't cover entries created while it was off. Fixed 2026-12-01
   (`tests/run.sh` section 23; full suite 159/159).
-- Step 3 (next): a recording-ready setup (terminal + dashboard side by side) and a
-  short script of what to say, for the demo video (milestone 10).
+- **Step 3: recording setup (`demo/record.sh`) and
+  [talk track](../DEMO_SCRIPT.md)**: written 2026-12-04; one run with the real
+  firewall is still to be confirmed.
 
 ---
 
@@ -289,3 +290,69 @@ All five phases now behave as captioned.
 - The demo's phase 3 failure (above). Lesson: a demo that switches a
   defence on *at runtime* tests a different path from a test suite that
   configures it *before* traffic. Section 23 now covers that path.
+
+---
+
+## Step 3: recording setup and talk track
+
+### Goal
+
+The demo needed three terminals' worth of preparation (network, firewall,
+dashboard) before it could be recorded. `demo/record.sh` does it in one
+command, and [DEMO_SCRIPT.md](../DEMO_SCRIPT.md) says what to point at and say.
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `demo/record.sh` (new) | Sets up whatever is missing, starts the dashboard, opens the browser, runs the demo with pauses, cleans up |
+| `docs/DEMO_SCRIPT.md` (new) | Preparation, talk track per phase, recovery, likely questions |
+
+### Code walkthrough
+
+- **It only undoes what it did.** `LOADED=1` is set only if the script loaded
+  the firewall; a firewall that was already loaded stays loaded.
+  `attack_demo.sh` applies the same rule to itself, so when it runs inside
+  `record.sh` it finds the firewall loaded and leaves it alone. The dashboard
+  therefore keeps its history until the very end.
+- **`setsid python3 dashboard/server.py`.** Ctrl-C sends SIGINT to every
+  process in the terminal's foreground process group. `setsid` puts the server
+  in its own session, so it isn't hit; the script's `EXIT` trap stops it.
+- **The browser is opened as `$SUDO_USER`**, not as root. On WSL that means
+  asking Windows (`cmd.exe /c start URL`). It is best effort: if it fails, the
+  address is on the screen.
+
+### Design decisions
+
+- **A wrapper, not new options in `attack_demo.sh`.** The demo stays usable on
+  its own, and setup doesn't mix with the experiment.
+- **No automatic window placement.** It differs per desktop; two key presses
+  do it.
+- **Pauses on by default**, because a narrated recording needs them
+  (`--auto` removes them).
+
+### How to test it
+
+```bash
+sudo demo/record.sh
+```
+
+Expected: the browser opens the dashboard; Enter starts phase 1; each phase
+waits for Enter; after phase 5 the dashboard stays up until Enter. Afterwards
+`ip link show veth0` shows no `xdp` (if it wasn't loaded before), and nothing
+listens on port 8080.
+
+**Tested so far (2026-12-04):** the whole flow in an unprivileged network
+namespace with a stand-in for `fw` (BPF can't be loaded there): setup,
+dashboard, pauses, cleanup. Still to confirm: a run with the real firewall and
+opening the Windows browser under `sudo`.
+
+### Viva / interview questions
+
+1. **Why `setsid` for the dashboard server?** Ctrl-C signals the whole
+   foreground process group; a separate session keeps the server out of it, so
+   it is stopped by the cleanup trap, in order.
+2. **How do two nested scripts avoid unloading each other's firewall?** Each
+   remembers whether *it* loaded the program and unloads only then.
+3. **Why not run the browser as root?** It processes untrusted content and
+   would leave root-owned files in the user's profile.
