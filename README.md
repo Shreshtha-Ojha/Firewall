@@ -17,7 +17,7 @@ iptables and nftables.
 | 5.5 | Hardening: debug flag, IPv6 policy, loose pickup, automated tests | Done |
 | 6 | SYN-flood mitigation + rate limiting | Done (per-source SYN rate limit, half-open cap, flood demo with measurements) |
 | 7 | Live web dashboard | Done (`fw stats/list/ct --json`, SSE server, page with drops, traffic, conntrack, settings) |
-| 8 | Attack demo | Demo verified; recording setup (`demo/record.sh`) written, first real run pending |
+| 8 | Attack demo | Done (5-phase demo, one-command recording setup, talk track) |
 | 9 | Benchmarks vs iptables/nftables | Tool written (`bench/compare.sh`); results pending |
 | 10 | Report, diagrams, demo video | — |
 

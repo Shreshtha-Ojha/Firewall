@@ -1,14 +1,14 @@
 # Milestone 8: attack demo
 
-**Status:** complete except for confirming step 3 on the real setup.
+**Status:** done (2026-12-04).
 - **Step 1: scripted, captioned demo (`demo/attack_demo.sh`)**: done
   2026-12-01 (first run below).
 - **Step 2: first run, and a firewall bug it exposed**: the half-open cap
   didn't cover entries created while it was off. Fixed 2026-12-01
   (`tests/run.sh` section 23; full suite 159/159).
 - **Step 3: recording setup (`demo/record.sh`) and
-  [talk track](../DEMO_SCRIPT.md)**: written 2026-12-04; one run with the real
-  firewall is still to be confirmed.
+  [talk track](../DEMO_SCRIPT.md)**: done 2026-12-04, confirmed with the real
+  firewall.
 
 ---
 
@@ -342,10 +342,23 @@ waits for Enter; after phase 5 the dashboard stays up until Enter. Afterwards
 `ip link show veth0` shows no `xdp` (if it wasn't loaded before), and nothing
 listens on port 8080.
 
-**Tested so far (2026-12-04):** the whole flow in an unprivileged network
-namespace with a stand-in for `fw` (BPF can't be loaded there): setup,
-dashboard, pauses, cleanup. Still to confirm: a run with the real firewall and
-opening the Windows browser under `sudo`.
+**Tested first** in an unprivileged network namespace with a stand-in for `fw`
+(BPF can't be loaded there): setup, dashboard, pauses, cleanup.
+
+**Run with the real firewall (2026-12-04), 15 s per phase, with pauses:**
+
+| Phase | User line | As captioned? |
+|---|---|---|
+| 1 baseline | `OK 5/5` throughout, median 0.3–0.7 ms | yes |
+| 2 unprotected | one `DEGRADED 4/5`, then `FAILING` to the end | yes |
+| 3 protected | one `FAILING` (switchover), then `OK 5/5` to the end, median 0.2 ms | yes |
+| 4 many sources | one `DEGRADED 3/4`, then `FAILING` to the end | yes |
+| 5 SYN cookies | one `FAILING` (switchover), then `OK 5/5` to the end, median 0.4–0.5 ms | yes |
+
+On the dashboard (read off the chart), drops by the SYN rate limit ran at about
+0.5M/s with one source, and mostly 0.9–1.2M/s with eight, after a first peak
+near 1.8M/s. Total dropped since load: 48M. The dashboard stayed live after the
+demo finished, as intended.
 
 ### Viva / interview questions
 
